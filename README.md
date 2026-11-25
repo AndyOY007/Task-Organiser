@@ -10,7 +10,7 @@ task state.
 
 ## Current status
 
-Milestone 4 of 6 (Telegram) is implemented. Working now:
+Milestone 5 of 6 (scheduler and reports) is implemented. Working now:
 
 - `src/` package with `pyproject.toml`, ruff, pytest and CI.
 - Environment/TOML configuration loading (`taskscribe.config`).
@@ -36,9 +36,15 @@ Milestone 4 of 6 (Telegram) is implemented. Working now:
 - Telegram bot with allowlist-first handlers, photo and album ingestion, an escaped confirmation
   diff with Confirm/Cancel buttons, idempotent callbacks, and `/help`, `/today`, `/open`, `/done`,
   `/move`, `/drop` and `/report` commands.
+- APScheduler jobs for the local-time morning digest, weekly report and proposal expiry, with
+  `scheduled_runs` guards and startup catch-up.
+- Weekly reports saved under `REPORTS_DIR`; optional LLM narrative is appended after the
+  authoritative, code-rendered numbers.
+- Full CLI: `init`, `run`, `ingest`, `digest --now`, `report --week [--date]`, `tasks`, `export` and
+  `migrate`.
 
-Not implemented yet (milestones 5–6): scheduler delivery, the full CLI command set, full
-documentation set and eval harness.
+Not implemented yet (milestone 6): full documentation set, service examples, licence, issue
+templates and eval harness.
 
 ## Development
 
@@ -75,7 +81,21 @@ cp .env.example .env
 
 The allowlist is mandatory: the process refuses to start when it is empty, and every handler
 checks it before touching a message or the database. Long polling is used by default, so no public
-URL or TLS certificate is needed.
+URL or TLS certificate is needed. `taskscribe run` also starts the scheduler and performs startup
+catch-up.
+
+### Other CLI commands
+
+```sh
+.venv/bin/taskscribe init                  # interactive timezone + .env setup, then migrate
+.venv/bin/taskscribe digest --now          # print today's digest without sending it
+.venv/bin/taskscribe report --week         # print and save this week's report
+.venv/bin/taskscribe tasks                 # list open tasks with IDs
+.venv/bin/taskscribe export --output dump.json
+```
+
+Scheduled delivery is guarded by `scheduled_runs`, so restarting after the digest time sends one
+digest for that date, not two. Manual CLI reads do not consume those guards.
 
 ## Privacy
 
@@ -88,4 +108,5 @@ No live Anthropic call was made: the provider is tested with mocked SDK response
 tool schema is checked as generated from the pydantic models. Forced tool choice is avoided because
 current Sonnet 5.5 documentation does not support it; see [`docs/DECISIONS.md`](docs/DECISIONS.md).
 No live Telegram conversation was performed: handlers are tested with mocked updates, bot methods
-and file downloads. The CI workflow has not been executed on a hosted runner yet.
+and file downloads. Scheduler jobs were exercised with an injected clock and a fake sender, not a
+long-running bot process. The CI workflow has not been executed on a hosted runner yet.

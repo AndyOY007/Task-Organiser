@@ -49,3 +49,13 @@ Each entry records a conservative choice where the build prompt was underspecifi
   idempotency.
 - **One bad album page is skipped, not fatal**: preprocessing errors are logged by exception type
   only and the remaining pages continue through the same extraction call.
+- **Scheduled messages go to the first allowed Telegram ID**: multi-user delivery is a non-goal and
+  the schema has no chat-id column.
+- **Catch-up only handles today's configured moments**: a missed weekly report is not sent on a
+  later weekday, avoiding a surprising report at the wrong time.
+- **Scheduled-run claims are released on any post-claim failure**: a transient send, narrator or
+  database error does not permanently suppress that date's message.
+- **LLM narratives are appended after the numbers section**: the deterministic code-rendered
+  figures remain untouched and are explicitly marked authoritative.
+- **Manual CLI digest/report do not claim `scheduled_runs`**: inspecting data must not consume the
+  guard used by scheduled delivery.

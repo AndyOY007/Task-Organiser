@@ -36,6 +36,29 @@ BACKOFF_SECONDS = (0.5, 1.0, 2.0)
 _TRANSIENT_ERRORS = (APITimeoutError, APIConnectionError, RateLimitError, OverloadedError)
 
 
+def _token_count(usage: Any, name: str) -> int | None:
+    value = getattr(usage, name, None)
+    if value is None and isinstance(usage, dict):
+        value = usage.get(name)
+    return int(value) if isinstance(value, (int, float)) else None
+
+
+def _friendly_error(exc: Exception) -> str:
+    if isinstance(exc, AuthenticationError):
+        return "the LLM API key was rejected; check ANTHROPIC_API_KEY"
+    if isinstance(exc, RateLimitError):
+        return "the LLM rate limit was reached; try again later"
+    if isinstance(exc, OverloadedError):
+        return "the LLM provider is overloaded; try again later"
+    if isinstance(exc, APITimeoutError):
+        return "the LLM request timed out; try again"
+    if isinstance(exc, APIConnectionError):
+        return "could not connect to the LLM provider"
+    if isinstance(exc, APIStatusError):
+        return f"the LLM provider returned HTTP {exc.status_code}"
+    return "the LLM request failed"
+
+
 class AnthropicExtractor:
     """Calls a configured Sonnet-class model with one strict extraction tool."""
 
@@ -81,13 +104,6 @@ class AnthropicExtractor:
                 f"daily LLM call limit reached ({self.max_calls_per_day}); try again tomorrow"
             )
 
-    @staticmethod
-    def _token_count(usage: Any, name: str) -> int | None:
-        value = getattr(usage, name, None)
-        if value is None and isinstance(usage, dict):
-            value = usage.get(name)
-        return int(value) if isinstance(value, (int, float)) else None
-
     def _log_call(self, *, ok: bool, error: str | None = None, usage: Any = None) -> None:
         with transaction(self.conn):
             record_llm_call(
@@ -96,8 +112,8 @@ class AnthropicExtractor:
                 model=self.model,
                 ok=ok,
                 created_at=self.clock.now().isoformat(),
-                input_tokens=self._token_count(usage, "input_tokens"),
-                output_tokens=self._token_count(usage, "output_tokens"),
+                input_tokens=_token_count(usage, "input_tokens"),
+                output_tokens=_token_count(usage, "output_tokens"),
                 error=error,
             )
 
@@ -143,22 +159,6 @@ class AnthropicExtractor:
             "strict": True,
         }
 
-    @staticmethod
-    def _friendly_error(exc: Exception) -> str:
-        if isinstance(exc, AuthenticationError):
-            return "the LLM API key was rejected; check ANTHROPIC_API_KEY"
-        if isinstance(exc, RateLimitError):
-            return "the LLM rate limit was reached; try again later"
-        if isinstance(exc, OverloadedError):
-            return "the LLM provider is overloaded; try again later"
-        if isinstance(exc, APITimeoutError):
-            return "the LLM request timed out; try again"
-        if isinstance(exc, APIConnectionError):
-            return "could not connect to the LLM provider"
-        if isinstance(exc, APIStatusError):
-            return f"the LLM provider returned HTTP {exc.status_code}"
-        return "the LLM request failed"
-
     async def extract(
         self, images: Sequence[ImageInput], context: ExtractionContext
     ) -> ExtractionResult:
@@ -180,13 +180,13 @@ class AnthropicExtractor:
             except _TRANSIENT_ERRORS as exc:
                 self._log_call(ok=False, error=type(exc).__name__)
                 if attempt + 1 >= self.max_attempts:
-                    raise ExtractionError(self._friendly_error(exc)) from exc
+                    raise ExtractionError(_friendly_error(exc)) from exc
                 delay = BACKOFF_SECONDS[min(attempt, len(BACKOFF_SECONDS) - 1)]
                 await asyncio.to_thread(self.sleep, delay)
                 continue
             except APIError as exc:
                 self._log_call(ok=False, error=type(exc).__name__)
-                raise ExtractionError(self._friendly_error(exc)) from exc
+                raise ExtractionError(_friendly_error(exc)) from exc
 
             try:
                 extracted, problem = self._parse_response(response)

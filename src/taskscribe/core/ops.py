@@ -38,6 +38,7 @@ from taskscribe.core.repo import (
     find_upload_by_hash,
     get_proposal,
     move_due_date,
+    pending_proposals_before,
     reset_upload,
     set_proposal_status,
     set_upload_status,
@@ -216,6 +217,21 @@ def cancel_proposal(conn: sqlite3.Connection, proposal_id: int, *, clock: Clock)
     return True
 
 
+def expire_proposals(conn: sqlite3.Connection, *, cutoff: str, clock: Clock) -> list[int]:
+    """Expire pending proposals older than the cutoff; return their IDs."""
+    resolved_at = clock.now().isoformat()
+    expired: list[int] = []
+    with transaction(conn):
+        for proposal in pending_proposals_before(conn, cutoff):
+            if not set_proposal_status(
+                conn, proposal.id, "expired", resolved_at, expected="pending"
+            ):
+                continue
+            set_upload_status(conn, proposal.upload_id, "cancelled")
+            expired.append(proposal.id)
+    return expired
+
+
 def store_proposal(
     conn: sqlite3.Connection,
     *,
@@ -304,6 +320,7 @@ __all__ = [
     "cancel_proposal",
     "complete_task_command",
     "drop_task_command",
+    "expire_proposals",
     "move_task_command",
     "store_proposal",
     "validate_operations",

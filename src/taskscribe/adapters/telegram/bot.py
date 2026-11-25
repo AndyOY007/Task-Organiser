@@ -10,6 +10,7 @@ from dataclasses import dataclass, field
 from datetime import date, timedelta
 from functools import wraps
 from logging import getLogger
+from pathlib import Path
 from typing import Any
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
@@ -24,10 +25,11 @@ from telegram.ext import (
 )
 
 from taskscribe.adapters.llm.base import ExtractionError
-from taskscribe.adapters.llm.factory import make_extractor
+from taskscribe.adapters.llm.factory import make_extractor, make_narrator
 from taskscribe.adapters.llm.images import album_sha256, normalise_image
 from taskscribe.adapters.llm.prompt import load_conventions
 from taskscribe.adapters.telegram.render import (
+    digest_keyboard,
     esc,
     flat,
     paginate,
@@ -57,6 +59,7 @@ from taskscribe.core.repo import (
     list_open_tasks,
 )
 from taskscribe.core.reports import build_digest, build_weekly_report, week_start_for
+from taskscribe.scheduler import SchedulerDeps, start_scheduler
 
 logger = getLogger(__name__)
 
@@ -77,6 +80,25 @@ class BotDeps:
     album_delay: float = 2.0
     albums: dict[str, AlbumBuffer] = field(default_factory=dict)
     background: set[asyncio.Task] = field(default_factory=set)
+
+
+class TelegramMessageSender:
+    """Scheduler delivery to the first configured user; no content is logged."""
+
+    def __init__(self, bot: Any, chat_id: int) -> None:
+        self.bot = bot
+        self.chat_id = chat_id
+
+    async def send_message(
+        self, text: str, *, parse_mode: str | None = None, reply_markup: Any | None = None
+    ) -> None:
+        await self.bot.send_message(
+            chat_id=self.chat_id, text=text, parse_mode=parse_mode, reply_markup=reply_markup
+        )
+
+    async def send_document(self, path: Path, *, caption: str | None = None) -> None:
+        with path.open("rb") as handle:
+            await self.bot.send_document(chat_id=self.chat_id, document=handle, caption=caption)
 
 
 def _deps(context: ContextTypes.DEFAULT_TYPE) -> BotDeps:
@@ -153,17 +175,6 @@ def _diff_keyboard(proposal_id: int) -> InlineKeyboardMarkup:
     )
 
 
-def _digest_keyboard(tasks: list[Any]) -> InlineKeyboardMarkup | None:
-    rows = [
-        [
-            InlineKeyboardButton(f"Done #{task.id}", callback_data=f"d:done:{task.id}"),
-            InlineKeyboardButton(f"Tomorrow #{task.id}", callback_data=f"d:tmr:{task.id}"),
-        ]
-        for task in tasks
-    ]
-    return InlineKeyboardMarkup(rows) if rows else None
-
-
 @guarded
 async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE, deps: BotDeps) -> None:
     await _reply_pages(update, render_help(), parse_mode="HTML")
@@ -175,7 +186,7 @@ async def today_command(update: Update, context: ContextTypes.DEFAULT_TYPE, deps
     with closing(deps.connect()) as conn:
         migrate(conn)
         digest = build_digest(conn, today)
-    keyboard = _digest_keyboard([*digest.due_today, *digest.overdue])
+    keyboard = digest_keyboard([*digest.due_today, *digest.overdue])
     await _reply_pages(update, render_today(digest), parse_mode="HTML", reply_markup=keyboard)
 
 
@@ -472,8 +483,31 @@ def _validate_startup(settings: Settings) -> None:
         raise RuntimeError("ANTHROPIC_API_KEY is not set; see .env.example")
 
 
+async def _post_init(application: Any) -> None:
+    deps: BotDeps = application.bot_data["deps"]
+    sender = TelegramMessageSender(application.bot, deps.settings.allowed_ids[0])
+
+    def build_narrator(conn: sqlite3.Connection):
+        return make_narrator(deps.settings, conn, deps.clock)
+
+    scheduled = SchedulerDeps(
+        settings=deps.settings,
+        clock=deps.clock,
+        connect=deps.connect,
+        sender=sender,
+        narrator_factory=build_narrator if deps.settings.report_narrative else None,
+    )
+    application.bot_data["scheduler"] = await start_scheduler(scheduled)
+
+
+async def _post_shutdown(application: Any) -> None:
+    scheduler = application.bot_data.get("scheduler")
+    if scheduler is not None:
+        scheduler.shutdown(wait=False)
+
+
 def run_bot(settings: Settings) -> None:
-    """Start long polling. The scheduler is attached in milestone 5."""
+    """Start long polling with the in-process scheduler attached."""
     _validate_startup(settings)
     conn = connect(settings.database_path)
     try:
@@ -492,6 +526,8 @@ def run_bot(settings: Settings) -> None:
         .token(
             settings.telegram_bot_token.get_secret_value()  # type: ignore[union-attr]
         )
+        .post_init(_post_init)
+        .post_shutdown(_post_shutdown)
         .build()
     )
     application.bot_data["deps"] = deps

@@ -5,6 +5,8 @@ from __future__ import annotations
 import html
 from collections.abc import Sequence
 
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup
+
 from taskscribe.core.models import (
     AddNote,
     CompleteTask,
@@ -126,6 +128,17 @@ def render_today(digest: Digest) -> str:
     if not digest.overdue:
         lines.append("(none)")
     return "\n".join(lines)
+
+
+def digest_keyboard(tasks: Sequence[Task]) -> InlineKeyboardMarkup | None:
+    rows = [
+        [
+            InlineKeyboardButton(f"Done #{task.id}", callback_data=f"d:done:{task.id}"),
+            InlineKeyboardButton(f"Tomorrow #{task.id}", callback_data=f"d:tmr:{task.id}"),
+        ]
+        for task in tasks
+    ]
+    return InlineKeyboardMarkup(rows) if rows else None
 
 
 def render_report(report: WeeklyReport) -> str:

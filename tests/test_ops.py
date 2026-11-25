@@ -19,6 +19,7 @@ from taskscribe.core.ops import (
     cancel_proposal,
     complete_task_command,
     drop_task_command,
+    expire_proposals,
     move_task_command,
     store_proposal,
     validate_operations,
@@ -167,6 +168,20 @@ def test_cancel_proposal_is_idempotent(conn, clock):
     assert cancel_proposal(conn, proposal_id, clock=clock)
     assert not cancel_proposal(conn, proposal_id, clock=clock)
     assert get_proposal(conn, proposal_id).status == "cancelled"
+
+
+def test_expire_proposals_is_idempotent(conn, clock):
+    upload_id, proposal_id = store_proposal(
+        conn, sha256="expire", operations=[AddNote(body="n", source_text="n")], clock=clock
+    )
+    cutoff = "2026-01-06T08:00:00+00:00"
+    assert expire_proposals(conn, cutoff=cutoff, clock=clock) == [proposal_id]
+    assert get_proposal(conn, proposal_id).status == "expired"
+    assert (
+        conn.execute("SELECT status FROM uploads WHERE id = ?", (upload_id,)).fetchone()[0]
+        == "cancelled"
+    )
+    assert expire_proposals(conn, cutoff=cutoff, clock=clock) == []
 
 
 def test_command_helpers_write_command_events(conn, clock, sink):

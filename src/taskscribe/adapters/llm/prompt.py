@@ -10,6 +10,7 @@ from taskscribe.core.models import ExtractionContext, ImageInput
 
 PROMPTS_DIR = Path(__file__).resolve().parent.parent.parent / "prompts"
 CORE_PROMPT_PATH = PROMPTS_DIR / "extraction.md"
+NARRATIVE_PROMPT_PATH = PROMPTS_DIR / "narrative.md"
 DEFAULT_CONVENTIONS_PATH = PROMPTS_DIR / "conventions.example.md"
 USER_CONVENTIONS_PATH = Path("conventions.md")
 
@@ -17,6 +18,11 @@ USER_CONVENTIONS_PATH = Path("conventions.md")
 def load_core_prompt() -> str:
     """Read the version-controlled prompt; no prompt text lives in Python strings."""
     return CORE_PROMPT_PATH.read_text(encoding="utf-8").strip()
+
+
+def load_narrative_prompt() -> str:
+    """Read the fixed narrative prompt; prose never changes computed figures."""
+    return NARRATIVE_PROMPT_PATH.read_text(encoding="utf-8").strip()
 
 
 def load_conventions(path: Path | None = None) -> str:
