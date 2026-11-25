@@ -1,0 +1,14 @@
+[
+  {
+    "op": "reschedule_task",
+    "task_id": 2,
+    "new_due_date": "2099-01-07",
+    "source_text": "Prepare notes -> 2099-01-07"
+  },
+  {
+    "op": "flag_ambiguous",
+    "source_text": "x task 999",
+    "reason": "unknown task id",
+    "candidate_task_ids": [999]
+  }
+]

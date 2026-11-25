@@ -1,0 +1,15 @@
+[
+  {
+    "op": "complete_task",
+    "task_id": 1,
+    "evidence": "x mark",
+    "source_text": "x Review draft"
+  },
+  {
+    "op": "create_task",
+    "title": "Send summary",
+    "due_date": "2099-01-06",
+    "due_date_source": "explicit",
+    "source_text": "Send summary -> 2099-01-06"
+  }
+]

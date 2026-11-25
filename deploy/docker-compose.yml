@@ -1,0 +1,10 @@
+services:
+  taskscribe:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    restart: unless-stopped
+    env_file:
+      - ../.env
+    volumes:
+      - ./data:/data

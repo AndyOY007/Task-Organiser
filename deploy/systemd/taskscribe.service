@@ -1,0 +1,22 @@
+[Unit]
+Description=taskscribe Telegram bot and scheduler
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=YOUR_USER
+Group=YOUR_GROUP
+WorkingDirectory=/opt/taskscribe
+EnvironmentFile=/opt/taskscribe/.env
+ExecStart=/opt/taskscribe/.venv/bin/taskscribe run
+Restart=always
+RestartSec=10
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/opt/taskscribe
+
+[Install]
+WantedBy=multi-user.target

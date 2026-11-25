@@ -38,6 +38,7 @@ from taskscribe.core.reports import (
     render_weekly_report,
     week_start_for,
 )
+from taskscribe.evaluate import format_scores, iter_case_dirs, load_case, run_evaluation
 from taskscribe.scheduler import save_report
 
 
@@ -67,6 +68,10 @@ def _parser() -> argparse.ArgumentParser:
 
     export = commands.add_parser("export", help="dump tasks and events as JSON")
     export.add_argument("--output", type=Path, help="write JSON to a file instead of stdout")
+
+    eval_cmd = commands.add_parser("eval", help="score labelled evaluation cases offline")
+    eval_cmd.add_argument("directory", type=Path, help="one case directory or a parent directory")
+    eval_cmd.add_argument("--date", type=date.fromisoformat, help="override today for fixed cases")
 
     commands.add_parser("migrate", help="apply database migrations")
     commands.add_parser("run", help="start the Telegram bot and scheduler")
@@ -331,6 +336,29 @@ def _cmd_export(args: argparse.Namespace, settings: Settings) -> int:
         conn.close()
 
 
+def _cmd_eval(args: argparse.Namespace, settings: Settings) -> int:
+    cases = [load_case(path) for path in iter_case_dirs(args.directory)]
+    clock = SystemClock()
+    today = args.date or clock.today(settings.tz)
+    conn = connect(settings.database_path)
+    try:
+        migrate(conn)
+        scores = asyncio.run(
+            run_evaluation(
+                cases=cases,
+                extractor=_make_extractor(settings, conn, clock),
+                today=today,
+                timezone_name=settings.timezone,
+                conventions=load_conventions(settings.conventions_path),
+                working_days=settings.working_day_set,
+            )
+        )
+    finally:
+        conn.close()
+    print(format_scores(scores))
+    return 0
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     args = _parser().parse_args(argv)
     try:
@@ -347,6 +375,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _cmd_tasks(settings)
         if args.command == "export":
             return _cmd_export(args, settings)
+        if args.command == "eval":
+            return _cmd_eval(args, settings)
         if args.command == "migrate":
             return _cmd_migrate(settings)
         from taskscribe.adapters.telegram.bot import run_bot
@@ -363,3 +393,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     ) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
+
+
+if __name__ == "__main__":  # pragma: no cover - convenience for `python -m taskscribe.cli`
+    raise SystemExit(main())

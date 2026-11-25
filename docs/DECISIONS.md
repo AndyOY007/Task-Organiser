@@ -59,3 +59,15 @@ Each entry records a conservative choice where the build prompt was underspecifi
   figures remain untouched and are explicitly marked authoritative.
 - **Manual CLI digest/report do not claim `scheduled_runs`**: inspecting data must not consume the
   guard used by scheduled delivery.
+- **Evaluation images are generated locally and gitignored**: private notes must never enter version
+  control, while the harness still has a deterministic smoke test.
+- **Shipped evaluation dates are set in 2099**: fixed fixtures stay in the future as the wall clock
+  advances, so production past-date validation does not rewrite expected operations.
+- **Evaluation scores are computed after production validation and date defaults**: the harness
+  measures what the application would actually apply, not raw model output.
+- **Deployment examples use placeholder users and paths**: no machine-specific identity belongs in
+  the repository; users adjust the unit file and Compose volume for their host.
+- **`KEEP_IMAGES` is documented as a reserved setting**: the base model never persists images, so
+  the option exists only for future provider implementations.
+- **Licence uses a generic contributors copyright line**: the project must not encode an original
+  author's personal identity.

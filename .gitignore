@@ -12,6 +12,7 @@ __pycache__/
 *.db
 *.db-*
 reports/
+deploy/data/
 conventions.md
 base-build-prompt.md
 *.jpg
