@@ -318,6 +318,19 @@ def set_upload_status(conn: sqlite3.Connection, upload_id: int, status: str) -> 
     conn.execute("UPDATE uploads SET status = ? WHERE id = ?", (status, upload_id))
 
 
+def reset_upload(
+    conn: sqlite3.Connection, upload_id: int, *, received_at: str, page_count: int
+) -> Upload:
+    """Reuse a failed upload row so a retry does not defeat hash idempotency."""
+    conn.execute(
+        "UPDATE uploads SET received_at = ?, page_count = ?, status = 'received' WHERE id = ?",
+        (received_at, page_count, upload_id),
+    )
+    upload = get_upload(conn, upload_id)
+    assert upload is not None
+    return upload
+
+
 def create_proposal(
     conn: sqlite3.Connection, *, upload_id: int, ops_json: str, created_at: str
 ) -> Proposal:
@@ -333,6 +346,15 @@ def create_proposal(
 
 def get_proposal(conn: sqlite3.Connection, proposal_id: int) -> Proposal | None:
     row = conn.execute("SELECT * FROM proposals WHERE id = ?", (proposal_id,)).fetchone()
+    return _row_to_proposal(row) if row else None
+
+
+def find_pending_proposal_for_upload(conn: sqlite3.Connection, upload_id: int) -> Proposal | None:
+    row = conn.execute(
+        "SELECT * FROM proposals WHERE upload_id = ? AND status = 'pending'"
+        " ORDER BY id DESC LIMIT 1",
+        (upload_id,),
+    ).fetchone()
     return _row_to_proposal(row) if row else None
 
 

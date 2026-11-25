@@ -9,6 +9,7 @@ from rapidfuzz import fuzz
 
 from taskscribe.core.models import (
     CreateTask,
+    DueDateSource,
     FlagAmbiguous,
     OpenTaskRef,
     Operation,
@@ -57,7 +58,12 @@ def apply_date_defaults(
     for operation in operations:
         if isinstance(operation, CreateTask) and operation.due_date is None:
             result.append(
-                operation.model_copy(update={"due_date": inferred, "due_date_source": "inferred"})
+                operation.model_copy(
+                    update={
+                        "due_date": inferred,
+                        "due_date_source": DueDateSource.INFERRED,
+                    }
+                )
             )
         else:
             result.append(operation)

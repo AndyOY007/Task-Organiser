@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import re
 import sqlite3
+import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
 MIGRATIONS_DIR = Path(__file__).resolve().parent.parent / "migrations"
 _MIGRATION_RE = re.compile(r"^(\d+)_.*\.sql$")
+_TX_DEPTH: dict[sqlite3.Connection, int] = {}
 
 
 def connect(path: str | Path) -> sqlite3.Connection:
@@ -24,15 +26,35 @@ def connect(path: str | Path) -> sqlite3.Connection:
 
 @contextmanager
 def transaction(conn: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
-    """Wrap a group of writes in one IMMEDIATE transaction."""
-    conn.execute("BEGIN IMMEDIATE")
+    """Wrap writes in one transaction; nested calls use rollback-safe savepoints."""
+    depth = _TX_DEPTH.get(conn, 0)
+    if depth == 0:
+        conn.execute("BEGIN IMMEDIATE")
+        _TX_DEPTH[conn] = 1
+        try:
+            yield conn
+        except BaseException:
+            conn.rollback()
+            raise
+        else:
+            conn.commit()
+        finally:
+            _TX_DEPTH.pop(conn, None)
+        return
+
+    name = f"taskscribe_sp_{depth}_{uuid.uuid4().hex}"
+    conn.execute(f"SAVEPOINT {name}")
+    _TX_DEPTH[conn] = depth + 1
     try:
         yield conn
     except BaseException:
-        conn.rollback()
+        conn.execute(f"ROLLBACK TO SAVEPOINT {name}")
+        conn.execute(f"RELEASE SAVEPOINT {name}")
         raise
     else:
-        conn.commit()
+        conn.execute(f"RELEASE SAVEPOINT {name}")
+    finally:
+        _TX_DEPTH[conn] = depth
 
 
 def current_version(conn: sqlite3.Connection) -> int:

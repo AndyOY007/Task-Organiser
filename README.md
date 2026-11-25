@@ -10,12 +10,12 @@ task state.
 
 ## Current status
 
-Milestone 2 of 6 (core) is implemented. Working now:
+Milestone 3 of 6 (extraction) is implemented. Working now:
 
 - `src/` package with `pyproject.toml`, ruff, pytest and CI.
 - Environment/TOML configuration loading (`taskscribe.config`).
 - Injectable UTC clock (`taskscribe.core.clock`).
-- SQLite connections with foreign keys + WAL, transactions and numbered migrations.
+- SQLite connections with foreign keys + WAL, nested transactions and numbered migrations.
 - `0001_init.sql` with the full base schema.
 - Pydantic operation union and extraction context models.
 - All SQL in `core/repo.py`, with task event logging in the same transaction.
@@ -24,9 +24,18 @@ Milestone 2 of 6 (core) is implemented. Working now:
 - Date defaults, carry-over matching and reschedule counting; see
   [`docs/semantics.md`](docs/semantics.md).
 - Digest and weekly report queries/renderers (no delivery yet).
+- Image preprocessing (EXIF orientation, metadata stripping, downscaling to 1568 px, JPEG) and
+  order-independent album hashing.
+- Prompt assembly from a version-controlled core prompt plus editable conventions; golden-file
+  tests cover both system and user prompts.
+- `VisionExtractor` protocol with a deterministic fake provider and an Anthropic provider using a
+  strict tool schema derived from the domain models, one validation retry, a daily call cap and
+  logged attempts.
+- Shared ingestion pipeline: duplicate hashes produce one proposal, failed uploads are retryable,
+  and `--dry-run` stores nothing.
 
-Not implemented yet (milestones 3–6): extraction adapters and image preprocessing, Telegram,
-scheduler delivery, CLI, full documentation set and eval harness.
+Not implemented yet (milestones 4–6): Telegram, scheduler delivery, the full CLI command set,
+full documentation set and eval harness.
 
 ## Development
 
@@ -40,6 +49,19 @@ python3 -m venv .venv
 
 Tests run fully offline and need no API key.
 
+### Try extraction without credentials
+
+```sh
+export LLM_PROVIDER=fake
+.venv/bin/taskscribe migrate
+.venv/bin/taskscribe ingest /path/to/your/note.jpg --dry-run
+```
+
+The fake provider returns an empty operation list; tests inject scripted results. Set
+`ANTHROPIC_API_KEY` and leave `LLM_PROVIDER=anthropic` to use the configured model instead. Copy
+`src/taskscribe/prompts/conventions.example.md` to `conventions.md` if you want to customise the
+note markers.
+
 ## Privacy
 
 Note images and open-task text are sent to the configured LLM provider. See
@@ -47,5 +69,7 @@ Note images and open-task text are sent to the configured LLM provider. See
 
 ## Unverified
 
-Nothing in this milestone needs live credentials, so all of it is covered by offline tests. The CI
-workflow has not been executed on a hosted runner yet.
+No live Anthropic call was made: the provider is tested with mocked SDK responses, and the strict
+tool schema is checked as generated from the pydantic models. Forced tool choice is avoided because
+current Sonnet 5.5 documentation does not support it; see [`docs/DECISIONS.md`](docs/DECISIONS.md).
+The CI workflow has not been executed on a hosted runner yet.

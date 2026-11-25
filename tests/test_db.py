@@ -60,6 +60,22 @@ def test_transaction_rolls_back_on_error(tmp_path):
     conn.close()
 
 
+def test_nested_transactions_use_savepoints(tmp_path):
+    conn = connect(tmp_path / "nested.sqlite3")
+    migrate(conn)
+    with transaction(conn):
+        conn.execute("INSERT INTO tasks(title, created_at) VALUES (?, ?)", ("original", "now"))
+        with pytest.raises(RuntimeError):
+            with transaction(conn):
+                conn.execute("UPDATE tasks SET title = ? WHERE id = 1", ("discarded",))
+                raise RuntimeError("boom")
+        assert conn.execute("SELECT title FROM tasks WHERE id = 1").fetchone()[0] == "original"
+        with transaction(conn):
+            conn.execute("UPDATE tasks SET title = ? WHERE id = 1", ("kept",))
+    assert conn.execute("SELECT title FROM tasks WHERE id = 1").fetchone()[0] == "kept"
+    conn.close()
+
+
 def test_foreign_keys_are_enforced(tmp_path):
     conn = connect(tmp_path / "fk.sqlite3")
     migrate(conn)

@@ -25,3 +25,17 @@ Each entry records a conservative choice where the build prompt was underspecifi
   similar names, so rename before publishing if a distinct identity is needed.
 - **Near-duplicate creations are flagged, not silently rewritten**: a strong fuzzy match to an open
   task becomes `flag_ambiguous` with the candidate ID, so the user decides the correct operation.
+- **Failed uploads remain retryable**: a `failed` upload row is reused on the next attempt, while a
+  pending, applied or cancelled hash is still reported as already processed. This avoids a failed
+  API call permanently blocking that photo.
+- **The CLI's `--dry-run` applies migrations but stores no upload, proposal or transcript**: the
+  schema must exist to build the open-task context, but previewed operations are never persisted.
+- **`LLM_PROVIDER=fake` selects the offline provider**: it makes `ingest` usable without credentials
+  and keeps the test suite fully offline.
+- **The extractor protocol is declared structurally in both `core/pipeline.py` and
+  `adapters/llm/base.py`**: this keeps SDK imports out of `core` while allowing adapters to implement
+  the same method signature.
+- **Image hashes are computed by the caller and passed to core**: preprocessing stays in the image
+  adapter, and the pipeline receives the normalised bytes plus their hash.
+- **Nested transactions use SQLite savepoints**: core helpers remain composable without threading an
+  `in_transaction` flag through every call.

@@ -10,7 +10,7 @@ from datetime import date, datetime
 from enum import StrEnum
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 
 class TaskKind(StrEnum):
@@ -64,7 +64,13 @@ class ImageInput(BaseModel):
     media_type: str
 
 
-class CreateTask(BaseModel):
+class StrictModel(BaseModel):
+    """Extraction models reject extra keys, matching the strict tool schema."""
+
+    model_config = ConfigDict(extra="forbid")
+
+
+class CreateTask(StrictModel):
     op: Literal["create_task"] = "create_task"
     title: str
     kind: TaskKind = TaskKind.TASK
@@ -73,27 +79,27 @@ class CreateTask(BaseModel):
     source_text: str
 
 
-class CompleteTask(BaseModel):
+class CompleteTask(StrictModel):
     op: Literal["complete_task"] = "complete_task"
     task_id: int = Field(gt=0)
     evidence: str
     source_text: str
 
 
-class RescheduleTask(BaseModel):
+class RescheduleTask(StrictModel):
     op: Literal["reschedule_task"] = "reschedule_task"
     task_id: int = Field(gt=0)
     new_due_date: date
     source_text: str
 
 
-class AddNote(BaseModel):
+class AddNote(StrictModel):
     op: Literal["add_note"] = "add_note"
     body: str
     source_text: str
 
 
-class FlagAmbiguous(BaseModel):
+class FlagAmbiguous(StrictModel):
     op: Literal["flag_ambiguous"] = "flag_ambiguous"
     source_text: str
     reason: str
@@ -106,7 +112,7 @@ Operation = Annotated[
 ]
 
 
-class ExtractionResult(BaseModel):
+class ExtractionResult(StrictModel):
     transcription: str
     operations: list[Operation]
 

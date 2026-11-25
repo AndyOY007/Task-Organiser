@@ -34,13 +34,20 @@ from taskscribe.core.repo import (
     create_task,
     create_upload,
     drop_task,
+    find_pending_proposal_for_upload,
+    find_upload_by_hash,
     get_proposal,
     move_due_date,
+    reset_upload,
     set_proposal_status,
     set_upload_status,
 )
 
 _OPERATIONS_ADAPTER = TypeAdapter(list[Operation])
+
+
+class DuplicateUploadError(ValueError):
+    """Raised when a processed image hash cannot be turned into a new proposal."""
 
 
 @dataclass
@@ -220,16 +227,16 @@ def store_proposal(
     """Persist a validated proposal. Duplicate hashes never create a second one."""
     now = clock.now().isoformat()
     with transaction(conn):
-        existing = conn.execute("SELECT id FROM uploads WHERE sha256 = ?", (sha256,)).fetchone()
+        existing = find_upload_by_hash(conn, sha256)
         if existing:
-            row = conn.execute(
-                "SELECT id FROM proposals WHERE upload_id = ? AND status = 'pending'"
-                " ORDER BY id DESC LIMIT 1",
-                (existing["id"],),
-            ).fetchone()
-            if row:
-                return int(existing["id"]), int(row["id"])
-        upload = create_upload(conn, sha256=sha256, received_at=now, page_count=page_count)
+            pending = find_pending_proposal_for_upload(conn, existing.id)
+            if pending is not None:
+                return existing.id, pending.id
+            if existing.status not in {"received", "failed", "proposed"}:
+                raise DuplicateUploadError(f"upload {existing.id} is already {existing.status}")
+            upload = reset_upload(conn, existing.id, received_at=now, page_count=page_count)
+        else:
+            upload = create_upload(conn, sha256=sha256, received_at=now, page_count=page_count)
         proposal = create_proposal(
             conn,
             upload_id=upload.id,
@@ -288,6 +295,7 @@ def drop_task_command(
 
 __all__ = [
     "ApplyResult",
+    "DuplicateUploadError",
     "ValidationError",
     "apply_operations",
     "apply_proposal",
