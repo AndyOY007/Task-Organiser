@@ -23,3 +23,5 @@ Each entry records a conservative choice where the build prompt was underspecifi
   the schema intentionally has no chat-id column.
 - **Name collision check**: PyPI name `taskscribe` was free; GitHub has unrelated repositories with
   similar names, so rename before publishing if a distinct identity is needed.
+- **Near-duplicate creations are flagged, not silently rewritten**: a strong fuzzy match to an open
+  task becomes `flag_ambiguous` with the candidate ID, so the user decides the correct operation.

@@ -10,16 +10,23 @@ task state.
 
 ## Current status
 
-Milestone 1 of 6 (skeleton) is implemented. Working now:
+Milestone 2 of 6 (core) is implemented. Working now:
 
 - `src/` package with `pyproject.toml`, ruff, pytest and CI.
 - Environment/TOML configuration loading (`taskscribe.config`).
 - Injectable UTC clock (`taskscribe.core.clock`).
 - SQLite connections with foreign keys + WAL, transactions and numbered migrations.
 - `0001_init.sql` with the full base schema.
+- Pydantic operation union and extraction context models.
+- All SQL in `core/repo.py`, with task event logging in the same transaction.
+- Mandatory validation: unknown/non-open IDs, past dates and near-duplicate creations become
+  ambiguities. Confirmed proposals are idempotent.
+- Date defaults, carry-over matching and reschedule counting; see
+  [`docs/semantics.md`](docs/semantics.md).
+- Digest and weekly report queries/renderers (no delivery yet).
 
-Not implemented yet (milestones 2–6): core operations, extraction, Telegram, scheduler/reports, CLI,
-documentation set and eval harness.
+Not implemented yet (milestones 3–6): extraction adapters and image preprocessing, Telegram,
+scheduler delivery, CLI, full documentation set and eval harness.
 
 ## Development
 
