@@ -10,7 +10,7 @@ task state.
 
 ## Current status
 
-Milestone 3 of 6 (extraction) is implemented. Working now:
+Milestone 4 of 6 (Telegram) is implemented. Working now:
 
 - `src/` package with `pyproject.toml`, ruff, pytest and CI.
 - Environment/TOML configuration loading (`taskscribe.config`).
@@ -33,9 +33,12 @@ Milestone 3 of 6 (extraction) is implemented. Working now:
   logged attempts.
 - Shared ingestion pipeline: duplicate hashes produce one proposal, failed uploads are retryable,
   and `--dry-run` stores nothing.
+- Telegram bot with allowlist-first handlers, photo and album ingestion, an escaped confirmation
+  diff with Confirm/Cancel buttons, idempotent callbacks, and `/help`, `/today`, `/open`, `/done`,
+  `/move`, `/drop` and `/report` commands.
 
-Not implemented yet (milestones 4–6): Telegram, scheduler delivery, the full CLI command set,
-full documentation set and eval harness.
+Not implemented yet (milestones 5–6): scheduler delivery, the full CLI command set, full
+documentation set and eval harness.
 
 ## Development
 
@@ -62,6 +65,18 @@ The fake provider returns an empty operation list; tests inject scripted results
 `src/taskscribe/prompts/conventions.example.md` to `conventions.md` if you want to customise the
 note markers.
 
+### Run the Telegram bot
+
+```sh
+cp .env.example .env
+# Fill in TELEGRAM_BOT_TOKEN and ALLOWED_TELEGRAM_USER_IDS in .env.
+.venv/bin/taskscribe run
+```
+
+The allowlist is mandatory: the process refuses to start when it is empty, and every handler
+checks it before touching a message or the database. Long polling is used by default, so no public
+URL or TLS certificate is needed.
+
 ## Privacy
 
 Note images and open-task text are sent to the configured LLM provider. See
@@ -72,4 +87,5 @@ Note images and open-task text are sent to the configured LLM provider. See
 No live Anthropic call was made: the provider is tested with mocked SDK responses, and the strict
 tool schema is checked as generated from the pydantic models. Forced tool choice is avoided because
 current Sonnet 5.5 documentation does not support it; see [`docs/DECISIONS.md`](docs/DECISIONS.md).
-The CI workflow has not been executed on a hosted runner yet.
+No live Telegram conversation was performed: handlers are tested with mocked updates, bot methods
+and file downloads. The CI workflow has not been executed on a hosted runner yet.

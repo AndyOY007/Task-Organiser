@@ -252,11 +252,12 @@ def complete_task_command(
     task_id: int,
     *,
     clock: Clock,
+    source: str = "command",
     dispatcher: EventDispatcher | None = None,
 ) -> Task:
     now = clock.now().isoformat()
     with transaction(conn):
-        task, event = complete_task(conn, task_id, now=now, source="command")
+        task, event = complete_task(conn, task_id, now=now, source=source)
     (dispatcher or default_dispatcher()).dispatch([event])
     return task
 
@@ -284,11 +285,12 @@ def drop_task_command(
     task_id: int,
     *,
     clock: Clock,
+    source: str = "command",
     dispatcher: EventDispatcher | None = None,
 ) -> Task:
     now = clock.now().isoformat()
     with transaction(conn):
-        task, event = drop_task(conn, task_id, now=now, source="command")
+        task, event = drop_task(conn, task_id, now=now, source=source)
     (dispatcher or default_dispatcher()).dispatch([event])
     return task
 

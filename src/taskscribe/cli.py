@@ -9,9 +9,8 @@ import sys
 from collections.abc import Sequence
 from pathlib import Path
 
-from taskscribe.adapters.llm.anthropic import AnthropicExtractor
 from taskscribe.adapters.llm.base import ExtractionError
-from taskscribe.adapters.llm.fake import FakeExtractor
+from taskscribe.adapters.llm.factory import make_extractor
 from taskscribe.adapters.llm.images import ImagePreprocessError, album_sha256, normalise_image
 from taskscribe.adapters.llm.prompt import load_conventions
 from taskscribe.config import Settings, load_settings
@@ -40,22 +39,12 @@ def _parser() -> argparse.ArgumentParser:
         help="print the proposed operations without storing anything",
     )
     commands.add_parser("migrate", help="apply database migrations")
+    commands.add_parser("run", help="start the Telegram bot and scheduler")
     return parser
 
 
 def _make_extractor(settings: Settings, conn: sqlite3.Connection, clock: SystemClock):
-    provider = settings.llm_provider.strip().lower()
-    if provider == "fake":
-        return FakeExtractor()
-    if provider == "anthropic":
-        return AnthropicExtractor(
-            api_key=settings.anthropic_api_key,
-            model=settings.llm_model,
-            conn=conn,
-            clock=clock,
-            max_calls_per_day=settings.llm_max_calls_per_day,
-        )
-    raise ExtractionError(f"unknown LLM_PROVIDER: {settings.llm_provider}")
+    return make_extractor(settings, conn, clock)
 
 
 def _load_image(path: Path) -> ImageInput | None:
@@ -175,7 +164,19 @@ def main(argv: Sequence[str] | None = None) -> int:
         settings = load_settings()
         if args.command == "ingest":
             return _cmd_ingest(args, settings)
-        return _cmd_migrate(settings)
-    except (ExtractionError, ImagePreprocessError, ValueError, OSError, sqlite3.Error) as exc:
+        if args.command == "migrate":
+            return _cmd_migrate(settings)
+        from taskscribe.adapters.telegram.bot import run_bot
+
+        run_bot(settings)
+        return 0
+    except (
+        ExtractionError,
+        ImagePreprocessError,
+        RuntimeError,
+        ValueError,
+        OSError,
+        sqlite3.Error,
+    ) as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1

@@ -85,3 +85,13 @@ def test_missing_api_key_is_a_readable_error(tmp_path, monkeypatch, capsys):
     monkeypatch.setenv("LLM_PROVIDER", "anthropic")
     assert cli.main(["ingest", str(_image(tmp_path)), "--dry-run"]) == 1
     assert "ANTHROPIC_API_KEY" in capsys.readouterr().err
+
+
+def test_run_starts_the_bot(tmp_path, monkeypatch):
+    _configure(tmp_path, monkeypatch)
+    from taskscribe.adapters.telegram import bot
+
+    started: list[object] = []
+    monkeypatch.setattr(bot, "run_bot", started.append)
+    assert cli.main(["run"]) == 0
+    assert len(started) == 1

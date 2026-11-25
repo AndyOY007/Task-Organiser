@@ -39,3 +39,13 @@ Each entry records a conservative choice where the build prompt was underspecifi
   adapter, and the pipeline receives the normalised bytes plus their hash.
 - **Nested transactions use SQLite savepoints**: core helpers remain composable without threading an
   `in_transaction` flag through every call.
+- **Telegram messages are rendered as HTML**: a small escape helper makes OCR-derived titles and
+  source lines safe, and pagination splits only on line boundaries so tags are never cut in half.
+- **Albums are buffered for a short fixed window**: the first message schedules a task and later
+  messages append to the same buffer, so one album produces one hash, one extraction call and one
+  proposal.
+- **Button callbacks use opaque `kind:action:id` strings**: the callback pattern rejects unknown
+  actions before a database connection is opened, and the handler re-checks task/proposal status for
+  idempotency.
+- **One bad album page is skipped, not fatal**: preprocessing errors are logged by exception type
+  only and the remaining pages continue through the same extraction call.
