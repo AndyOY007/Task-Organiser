@@ -22,6 +22,9 @@ from taskscribe.core.models import ImageInput
 CANARY_CAP_TOKENS = 32_000  # keeps the check safe on a free tier whatever the window size
 CANARY_DEFAULT_TOKENS = 6_000  # probe size when the context window is unknown
 CANARY_FILL = 0.9
+# Generous on purpose: thinking models spend output tokens on reasoning before they answer,
+# and a tiny limit would make a healthy model look broken.
+DIAG_MAX_TOKENS = 1024
 
 
 class CheckAnswer(BaseModel):
@@ -112,7 +115,7 @@ async def run_provider_check(
                 system=system,
                 user="Reply with the single word: ok",
                 purpose="provider_check",
-                max_tokens=16,
+                max_tokens=DIAG_MAX_TOKENS,
             ),
             report,
             latencies,
@@ -138,7 +141,7 @@ async def run_provider_check(
                     ),
                     images=[synthetic_page()],
                     purpose="provider_check",
-                    max_tokens=128,
+                    max_tokens=DIAG_MAX_TOKENS,
                 ),
                 report,
                 latencies,
@@ -177,7 +180,7 @@ async def run_provider_check(
                     schema_name="submit_answer",
                     mode=mode,  # type: ignore[arg-type]
                     purpose="provider_check",
-                    max_tokens=64,
+                    max_tokens=DIAG_MAX_TOKENS,
                 ),
                 report,
                 latencies,
@@ -204,7 +207,9 @@ async def run_provider_check(
     try:
         response = await _timed(
             chat,
-            ChatRequest(system=system, user=prompt, purpose="provider_check", max_tokens=32),
+            ChatRequest(
+                system=system, user=prompt, purpose="provider_check", max_tokens=DIAG_MAX_TOKENS
+            ),
             report,
             latencies,
         )
