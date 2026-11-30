@@ -1,56 +1,65 @@
-# Adding an extractor provider
+# Adding a provider
 
-The base model supports Anthropic and an offline fake provider. Adding another hosted or local
-vision model should require one new adapter file plus a factory branch; no change to `core` is
-needed.
+A provider is one file in `src/taskscribe/adapters/llm/` that implements `ChatModel`: it maps
+messages and images to one API and maps that API's errors to the model layer's error hierarchy.
+Prompts, structured-output fallback, JSON recovery, validation, retries, throttling and call
+logging are provider-neutral and already written (`structured.py`, `throttle.py`, `pipeline.py`), so
+a new provider does not touch them and nothing outside `adapters/llm/` changes.
 
-## 1. Implement the protocol
-
-Create `src/taskscribe/adapters/llm/<provider>.py` with a class implementing `VisionExtractor`:
+## 1. Implement `ChatModel`
 
 ```python
-class MyExtractor:
-    async def extract(self, images, context):
+class MyChat:
+    provider = "my_provider"
+
+    def __init__(self, *, model, api_key, capabilities, ...):
+        self.model = model                  # always from configuration, never hardcoded
+        self.capabilities = capabilities    # ProviderCapabilities, resolved by the registry
+
+    async def complete(self, request: ChatRequest) -> ChatResponse:
         ...
-        return ExtractionResult(transcription=..., operations=[...])
 ```
 
-`images` is a sequence of normalised `ImageInput` values (bytes plus media type) and `context` is an
-`ExtractionContext` containing only the current date, weekday, timezone, conventions and capped open
-tasks. Return an `ExtractionResult` validated with the same pydantic models used everywhere else.
-If the provider returns raw JSON, validate it with `ExtractionResult.model_validate(...)`.
+`ChatRequest` carries `system`, `user`, optional `images` (normalised bytes plus media type), an
+optional JSON `schema` with `schema_name`, and a requested `mode` (`tool`, `json_schema`, `prompt`,
+or `None` for plain text). Return `ChatResponse(text=..., parsed=..., usage=...)`: `parsed` for an
+already-decoded tool call, `text` otherwise, and `usage` only when the provider reports it (else
+`None`).
 
-## 2. Keep the same safety properties
+## 2. Map every failure to the hierarchy
 
-- Generate the operation tool schema from `core/models.py`, not from a hand-written copy. The
-  Anthropic adapter uses `transform_schema`; adapt the equivalent helper for your SDK.
-- Treat image text and task titles as untrusted data. The model must only return data; it gets no
-  tool that can write, send or execute anything.
-- On a schema validation failure, append the error to the request and retry exactly once. On rate
-  limits or transient network errors, use capped backoff and a hard attempt limit. Surface a clear,
-  content-free error otherwise.
-- Use the injected `Clock` for timestamps and call `record_llm_call` through `core/repo.py` for
-  every attempt so `LLM_MAX_CALLS_PER_DAY` is shared with all other providers. Do not write SQL in
-  the adapter.
-- Never log image bytes, transcriptions, task titles, note bodies, prompts or secrets. Log exception
-  types and error classes only.
-- Do not hardcode a model ID or prices in the adapter. Read the model from `LLM_MODEL` and link to
-  provider pricing in documentation rather than copying prices.
+Nothing above `adapters/llm/` catches a vendor exception. Raise these from `adapters/llm/base.py`:
 
-## 3. Register the provider
+| Situation | Error |
+|---|---|
+| connection failure, timeout, 5xx | `ProviderUnavailable` |
+| 429 / rate limit | `RateLimited(retry_after=...)` (seconds, when the provider says) |
+| daily or billing quota used up | `QuotaExhausted` |
+| safety refusal | `ProviderRefused` |
+| the server rejects tool or schema parameters, or returns unusable structure | `MalformedOutput` (the structured layer then falls back one mode) |
+| prompt larger than the window | `ContextTooLarge` |
+| bad key, unknown model or endpoint | `ConfigError` |
 
-Add a branch to `make_extractor` in `src/taskscribe/adapters/llm/factory.py` and document the new
-`LLM_PROVIDER` value in [configuration.md](configuration.md) and [privacy.md](privacy.md). If the
-provider can also write report prose, add a matching `Narrator` implementation and register it in
-`make_narrator`.
+Messages must be plain and must never contain image bytes, prompts, task titles, note bodies or
+secrets. Import a vendor SDK lazily inside the constructor so the base install does not need it, and
+declare it as an optional extra in `pyproject.toml`.
 
-## 4. Test offline
+## 3. Register it
 
-Add tests with a mocked client that return representative tool-use responses: a valid result, a
-schema-invalid result followed by a corrected one, a rate-limit retry, a hard cap rejection and an
-empty/refused result. Assert that `llm_calls` records the right purpose and outcome and that no
-content appears in logs. Use `taskscribe eval evals/cases` to compare output against the labelled
-cases on your own note images.
+In `registry.py`, write a factory and call `register_provider(name, ProviderSpec(...))` with the
+provider's default `ProviderCapabilities` (vision, tool calling, JSON-schema output, max images,
+local, context tokens). Every capability is overridable from configuration, so choose conservative
+defaults. Set `needs_key` and `needs_base_url` so startup validation can give readable errors. Add
+the provider name to the table in [providers.md](providers.md) and state plainly whether it has been
+verified against the live API.
 
-The `FakeExtractor` in `adapters/llm/fake.py` is the smallest complete example: it implements the
-protocol, stores the context for assertions and returns scripted results without any network call.
+## 4. Pass the contract suite
+
+Add a harness to `tests/test_provider_contract.py` that turns the neutral scenarios into your
+provider's native responses over a mocked transport. A provider is accepted only when it passes the
+whole suite: text call, image call, forced structured output in each supported mode, malformed-output
+recovery, rate-limit mapped to `RateLimited` with `retry_after`, quota to `QuotaExhausted`, timeout
+to `ProviderUnavailable`, refusal to `ProviderRefused`, oversize input to `ContextTooLarge`, and
+token usage reported when present and `None` when not.
+
+`FakeChat` in `fake.py` is the smallest complete example.

@@ -11,6 +11,7 @@ from pathlib import Path
 
 from pydantic import TypeAdapter
 
+from taskscribe.core.guards import GuardConfig
 from taskscribe.core.models import (
     CompleteTask,
     CreateTask,
@@ -25,7 +26,7 @@ from taskscribe.core.models import (
     TaskKind,
     TaskStatus,
 )
-from taskscribe.core.ops import validate_operations
+from taskscribe.core.ops import check_operations
 from taskscribe.core.pipeline import Extractor
 from taskscribe.core.reconcile import apply_date_defaults, weekday_name
 
@@ -49,6 +50,9 @@ class CaseScore:
     missed_completions: int
     duplicate_creations_should_match: int
     date_accuracy: float
+    guards_fired: int = 0
+    flagged: int = 0
+    operations: int = 0
 
 
 @dataclass
@@ -62,6 +66,15 @@ class AggregateScore:
     @property
     def date_accuracy(self) -> float:
         return _mean([case.date_accuracy for case in self.cases])
+
+    @property
+    def guards_fired(self) -> int:
+        return sum(case.guards_fired for case in self.cases)
+
+    @property
+    def flag_rate(self) -> float:
+        total = sum(case.operations for case in self.cases)
+        return sum(case.flagged for case in self.cases) / total if total else 0.0
 
     @property
     def wrong_task_ids(self) -> int:
@@ -166,6 +179,7 @@ def score_case(
     expected: Sequence[Operation],
     actual: Sequence[Operation],
     valid_ids: set[int],
+    guards_fired: int = 0,
 ) -> CaseScore:
     expected_types = Counter(type(operation).__name__ for operation in expected)
     actual_types = Counter(type(operation).__name__ for operation in actual)
@@ -182,6 +196,9 @@ def score_case(
             _non_create_sources(expected) & _created_sources(actual)
         ),
         date_accuracy=date_hits / len(expected_dates) if expected_dates else 1.0,
+        guards_fired=guards_fired,
+        flagged=sum(isinstance(operation, FlagAmbiguous) for operation in actual),
+        operations=len(actual),
     )
 
 
@@ -207,26 +224,30 @@ async def run_case(
     timezone_name: str,
     conventions: str,
     working_days: frozenset[int],
+    glossary: str = "",
+    guard_config: GuardConfig | None = None,
 ) -> CaseScore:
-    """Extract once, then apply the same validation used in production."""
+    """Extract once, then apply the same validation and guards used in production."""
     context = ExtractionContext(
         today=today,
         weekday=weekday_name(today),
         timezone=timezone_name,
         open_tasks=case.open_tasks,
         conventions=conventions,
+        glossary=glossary,
     )
     result = await extractor.extract([case.image], context)
     if not isinstance(result, ExtractionResult):
         result = ExtractionResult.model_validate(result)
     valid_ids = {task.id for task in case.open_tasks} | _operation_ids(case.expected)
-    validated = validate_operations(result.operations, _domain_tasks(case), today)
-    actual = apply_date_defaults(validated, today, working_days)
+    outcome = check_operations(result.operations, _domain_tasks(case), today, config=guard_config)
+    actual = apply_date_defaults(outcome.operations, today, working_days)
     return score_case(
         name=case.name,
         expected=case.expected,
         actual=actual,
         valid_ids=valid_ids,
+        guards_fired=len(outcome.fired),
     )
 
 
@@ -238,6 +259,8 @@ async def run_evaluation(
     timezone_name: str,
     conventions: str,
     working_days: frozenset[int],
+    glossary: str = "",
+    guard_config: GuardConfig | None = None,
 ) -> AggregateScore:
     """Score every case with one configured extractor."""
     scores = [
@@ -248,26 +271,60 @@ async def run_evaluation(
             timezone_name=timezone_name,
             conventions=conventions,
             working_days=working_days,
+            glossary=glossary,
+            guard_config=guard_config,
         )
         for case in cases
     ]
     return AggregateScore(cases=scores)
 
 
-def format_scores(scores: AggregateScore) -> str:
-    lines: list[str] = []
-    for case in scores.cases:
-        lines.append(
-            f"{case.name}: type={case.type_accuracy:.2f} date={case.date_accuracy:.2f} "
-            f"wrong_ids={case.wrong_task_ids} missed_completions={case.missed_completions} "
-            f"duplicate_creations={case.duplicate_creations_should_match}"
-        )
-    lines.append(
-        "aggregate: "
-        f"type={scores.type_accuracy:.2f} date={scores.date_accuracy:.2f} "
-        f"wrong_ids={scores.wrong_task_ids} missed_completions={scores.missed_completions} "
-        f"duplicate_creations={scores.duplicate_creations_should_match}"
+def _line(label: str, **values: object) -> str:
+    parts = " ".join(f"{key}={value}" for key, value in values.items())
+    return f"{label}: {parts}"
+
+
+def _case_line(case: CaseScore) -> str:
+    return _line(
+        case.name,
+        type=f"{case.type_accuracy:.2f}",
+        date=f"{case.date_accuracy:.2f}",
+        wrong_ids=case.wrong_task_ids,
+        missed_completions=case.missed_completions,
+        duplicate_creations=case.duplicate_creations_should_match,
+        guards_fired=case.guards_fired,
+        flagged=f"{case.flagged}/{case.operations}",
     )
+
+
+def aggregate_metrics(scores: AggregateScore) -> dict[str, str]:
+    return {
+        "type accuracy": f"{scores.type_accuracy:.2f}",
+        "date accuracy": f"{scores.date_accuracy:.2f}",
+        "wrong task IDs": str(scores.wrong_task_ids),
+        "missed completions": str(scores.missed_completions),
+        "duplicate creations": str(scores.duplicate_creations_should_match),
+        "guards fired": str(scores.guards_fired),
+        "flagged rate": f"{scores.flag_rate:.2f}",
+    }
+
+
+def format_scores(scores: AggregateScore) -> str:
+    lines = [_case_line(case) for case in scores.cases]
+    metrics = aggregate_metrics(scores)
+    lines.append(
+        _line("aggregate", **{key.replace(" ", "_"): value for key, value in metrics.items()})
+    )
+    return "\n".join(lines)
+
+
+def format_comparison(first: tuple[str, AggregateScore], second: tuple[str, AggregateScore]) -> str:
+    """Two configurations side by side over the same cases."""
+    a, b = aggregate_metrics(first[1]), aggregate_metrics(second[1])
+    width = max(len(key) for key in a) + 2
+    column = max(len(first[0]), len(second[0]), 8) + 2
+    lines = [f"{'':<{width}}{first[0]:<{column}}{second[0]:<{column}}"]
+    lines += [f"{key:<{width}}{a[key]:<{column}}{b[key]:<{column}}" for key in a]
     return "\n".join(lines)
 
 
@@ -275,6 +332,7 @@ __all__ = [
     "AggregateScore",
     "CaseScore",
     "EvalCase",
+    "format_comparison",
     "format_scores",
     "iter_case_dirs",
     "load_case",

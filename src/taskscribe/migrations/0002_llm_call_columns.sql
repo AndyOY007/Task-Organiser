@@ -1,0 +1,4 @@
+ALTER TABLE llm_calls ADD COLUMN slot TEXT NOT NULL DEFAULT '';
+ALTER TABLE llm_calls ADD COLUMN provider TEXT NOT NULL DEFAULT '';
+ALTER TABLE llm_calls ADD COLUMN structured_mode TEXT;
+ALTER TABLE llm_calls ADD COLUMN latency_ms INTEGER;

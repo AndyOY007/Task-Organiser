@@ -13,7 +13,7 @@ from logging import getLogger
 from pathlib import Path
 from typing import Any
 
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram import InlineKeyboardMarkup, Update
 from telegram.error import BadRequest
 from telegram.ext import (
     ApplicationBuilder,
@@ -24,25 +24,43 @@ from telegram.ext import (
     filters,
 )
 
-from taskscribe.adapters.llm.base import ExtractionError
-from taskscribe.adapters.llm.factory import make_extractor, make_narrator
+from taskscribe.adapters.llm.base import (
+    ConfigError,
+    ContextTooLarge,
+    LlmError,
+    MalformedOutput,
+    ProviderRefused,
+    ProviderUnavailable,
+    QuotaExhausted,
+    RateLimited,
+)
 from taskscribe.adapters.llm.images import album_sha256, normalise_image
-from taskscribe.adapters.llm.prompt import load_conventions
+from taskscribe.adapters.llm.prompt import load_conventions, load_glossary
+from taskscribe.adapters.llm.registry import (
+    build_extractor,
+    log_startup_warnings,
+    resolve_capabilities,
+    validate_configuration,
+)
+from taskscribe.adapters.llm.throttle import utc_day_start
 from taskscribe.adapters.telegram.render import (
+    diff_keyboard,
     digest_keyboard,
     esc,
-    flat,
+    mass_confirm_keyboard,
     paginate,
     render_diff,
     render_help,
     render_open_tasks,
     render_report,
+    render_status,
     render_today,
 )
 from taskscribe.config import WEEKDAYS, Settings
 from taskscribe.core.clock import Clock, SystemClock
 from taskscribe.core.db import connect, migrate
 from taskscribe.core.events import EventDispatcher
+from taskscribe.core.guards import exceeds_mass_change
 from taskscribe.core.models import ImageInput, TaskStatus
 from taskscribe.core.ops import (
     apply_proposal,
@@ -50,11 +68,14 @@ from taskscribe.core.ops import (
     complete_task_command,
     drop_task_command,
     move_task_command,
+    resolve_flag,
 )
 from taskscribe.core.pipeline import Extractor, build_pipeline_context, ingest_images
 from taskscribe.core.repo import (
     TaskNotFoundError,
     TaskNotOpenError,
+    count_llm_calls_since,
+    count_open_tasks,
     get_task,
     list_open_tasks,
 )
@@ -164,17 +185,6 @@ def _parse_task_date(value: str, today: date) -> date:
     return date.fromisoformat(value)
 
 
-def _diff_keyboard(proposal_id: int) -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup(
-        [
-            [
-                InlineKeyboardButton("Confirm", callback_data=f"p:c:{proposal_id}"),
-                InlineKeyboardButton("Cancel", callback_data=f"p:x:{proposal_id}"),
-            ]
-        ]
-    )
-
-
 @guarded
 async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE, deps: BotDeps) -> None:
     await _reply_pages(update, render_help(), parse_mode="HTML")
@@ -259,6 +269,46 @@ async def move_command(update: Update, context: ContextTypes.DEFAULT_TYPE, deps:
     await _reply_pages(update, f"Moved #{task_id} to {target.isoformat()}", parse_mode=None)
 
 
+def status_rows(deps: BotDeps, conn: sqlite3.Connection) -> list[tuple[str, str]]:
+    """What is configured, where data goes, and how much of today's call cap is used."""
+    settings = deps.settings
+    rows: list[tuple[str, str]] = [
+        ("pipeline", settings.llm_pipeline),
+        ("profile", settings.llm_profile),
+    ]
+    leaves = False
+    for name in settings.active_slot_names:
+        slot = settings.slot(name)
+        local = resolve_capabilities(slot).local
+        leaves = leaves or not local
+        rows.append(
+            (
+                name,
+                f"{slot.provider} / {slot.model or '-'} / mode {slot.structured_mode} / "
+                f"{'local' if local else 'REMOTE'}",
+            )
+        )
+    rows.append(
+        (
+            "data",
+            "note images and open-task text LEAVE this machine"
+            if leaves
+            else "stays on this machine or private network",
+        )
+    )
+    used = count_llm_calls_since(conn, utc_day_start(deps.clock))
+    rows.append(("model calls today", f"{used} of {settings.llm_max_calls_per_day}"))
+    return rows
+
+
+@guarded
+async def status_command(update: Update, context: ContextTypes.DEFAULT_TYPE, deps: BotDeps) -> None:
+    with closing(deps.connect()) as conn:
+        migrate(conn)
+        rows = status_rows(deps, conn)
+    await _reply_pages(update, render_status(rows), parse_mode="HTML")
+
+
 @guarded
 async def report_command(update: Update, context: ContextTypes.DEFAULT_TYPE, deps: BotDeps) -> None:
     today = deps.clock.today(deps.settings.tz)
@@ -297,12 +347,48 @@ async def _normalise_pages(
         try:
             file = await context.bot.get_file(file_id)
             raw = bytes(await file.download_as_bytearray())
-            data, media_type = normalise_image(raw)
+            data, media_type = normalise_image(raw, deps.settings.max_image_edge)
             images.append(ImageInput(data=data, media_type=media_type))
         except Exception as exc:  # one bad page must not abort the rest
             logger.debug("image preprocessing failed: %s", type(exc).__name__)
             warnings.append(f"Page {number} could not be processed.")
     return images, warnings
+
+
+def failure_message(exc: LlmError) -> str:
+    """Say what happened and what to do. Never includes note content."""
+    resend = " You can send the same photo again."
+    if isinstance(exc, RateLimited):
+        wait = (
+            f" Try again in about {int(exc.retry_after) + 1} seconds."
+            if exc.retry_after is not None
+            else " Try again in a few minutes."
+        )
+        return "The model provider is rate limiting requests." + wait + resend
+    if isinstance(exc, QuotaExhausted):
+        return (
+            "The daily quota or call limit is used up, so no more photos can be read today. "
+            "Try again tomorrow, or raise LLM_MAX_CALLS_PER_DAY if your provider allows it."
+        )
+    if isinstance(exc, ProviderUnavailable):
+        return (
+            "The model provider could not be reached. Check it is running, then try again." + resend
+        )
+    if isinstance(exc, MalformedOutput):
+        return (
+            "The model's answer was unusable even after one retry, so nothing was changed. "
+            "Try again, or switch to a stronger model." + resend
+        )
+    if isinstance(exc, ContextTooLarge):
+        return (
+            "The page or prompt is too large for the model. Send a smaller photo, lower "
+            "IMAGE_MAX_EDGE, or raise the slot's context window." + resend
+        )
+    if isinstance(exc, ProviderRefused):
+        return "The model declined to read this page. Try a different photo or model." + resend
+    if isinstance(exc, ConfigError):
+        return f"The model setup needs fixing: {exc}"
+    return "The model call failed. Try again later." + resend
 
 
 async def _process_upload(
@@ -321,7 +407,8 @@ async def _process_upload(
                 clock=deps.clock,
                 tz=deps.settings.tz,
                 conventions=load_conventions(deps.settings.conventions_path),
-                max_tasks=deps.settings.context_max_tasks,
+                glossary=load_glossary(deps.settings.glossary_path),
+                max_tasks=deps.settings.max_context_tasks,
             )
             result = await ingest_images(
                 conn,
@@ -332,21 +419,36 @@ async def _process_upload(
                 clock=deps.clock,
                 working_days=deps.settings.working_day_set,
                 store_transcripts=deps.settings.store_transcripts,
+                guard_config=deps.settings.guard_config,
             )
         if result.duplicate:
             await _reply_pages(
                 update, "Already processed: this page was uploaded before.", parse_mode=None
             )
             return
+        if result.nothing_found:
+            await _reply_pages(
+                update,
+                "Nothing found: the model returned no tasks for this page. Check the photo is "
+                "sharp and well lit, then send it again.",
+                parse_mode=None,
+            )
+            return
         assert result.proposal_id is not None
-        text = render_diff(result.operations, result.proposal_id)
-        if warnings:
-            text += "\n\n" + "\n".join(flat(warning) for warning in warnings)
-        await _reply_pages(
-            update, text, parse_mode="HTML", reply_markup=_diff_keyboard(result.proposal_id)
+        text = render_diff(
+            result.operations,
+            result.proposal_id,
+            mass_change=result.mass_change,
+            warnings=[*result.warnings, *warnings],
         )
-    except ExtractionError as exc:
-        await _reply_pages(update, f"Extraction failed: {esc(exc)}", parse_mode="HTML")
+        await _reply_pages(
+            update,
+            text,
+            parse_mode="HTML",
+            reply_markup=diff_keyboard(result.operations, result.proposal_id),
+        )
+    except LlmError as exc:
+        await _reply_pages(update, failure_message(exc), parse_mode=None)
     except Exception as exc:
         logger.error("ingest failed: %s", type(exc).__name__)
         await _reply_pages(update, "Processing failed; please try again.", parse_mode=None)
@@ -377,6 +479,50 @@ async def photo_message(update: Update, context: ContextTypes.DEFAULT_TYPE, deps
     await _process_upload(deps, update, context, file_ids, [])
 
 
+async def _edit(query: Any, text: str, markup: InlineKeyboardMarkup | None) -> None:
+    try:
+        await query.edit_message_text(text=text, parse_mode="HTML", reply_markup=markup)
+    except BadRequest:
+        pass
+
+
+async def _resolve_flag_callback(query: Any, data: str, deps: BotDeps) -> None:
+    """One tap resolves one flagged operation in place; a second tap is a polite no-op."""
+    try:
+        _, raw_proposal, raw_index, action = data.split(":")
+        proposal_id, index = int(raw_proposal), int(raw_index)
+    except ValueError:
+        await query.answer("Unknown action.")
+        return
+    choice = {"i": "ignore", "n": "new"}.get(action) or (
+        f"task:{action[1:]}" if action.startswith("c") and action[1:].isdigit() else ""
+    )
+    today = deps.clock.today(deps.settings.tz)
+    with closing(deps.connect()) as conn:
+        migrate(conn)
+        operations = (
+            resolve_flag(
+                conn,
+                proposal_id,
+                index,
+                choice,
+                today=today,
+                working_days=deps.settings.working_day_set,
+            )
+            if choice
+            else None
+        )
+        if operations is None:
+            await query.answer("That item was already resolved.")
+            return
+        mass = exceeds_mass_change(
+            operations, count_open_tasks(conn), deps.settings.guard_mass_change_fraction
+        )
+    await query.answer("Updated.")
+    text = render_diff(operations, proposal_id, mass_change=mass)
+    await _edit(query, paginate(text)[0], diff_keyboard(operations, proposal_id))
+
+
 async def _finish_callback(query: Any, text: str) -> None:
     try:
         await query.edit_message_text(text=text, reply_markup=InlineKeyboardMarkup([]))
@@ -388,6 +534,9 @@ async def _finish_callback(query: Any, text: str) -> None:
 async def callback_query(update: Update, context: ContextTypes.DEFAULT_TYPE, deps: BotDeps) -> None:
     query = update.callback_query
     data = query.data or ""
+    if data.startswith("r:"):
+        await _resolve_flag_callback(query, data, deps)
+        return
     await query.answer()
     try:
         kind, action, raw_id = data.split(":")
@@ -399,15 +548,31 @@ async def callback_query(update: Update, context: ContextTypes.DEFAULT_TYPE, dep
     if kind == "p":
         with closing(deps.connect()) as conn:
             migrate(conn)
-            if action == "c":
+            if action in {"c", "y"}:
                 result = apply_proposal(
-                    conn, task_or_proposal_id, clock=deps.clock, dispatcher=deps.dispatcher
+                    conn,
+                    task_or_proposal_id,
+                    clock=deps.clock,
+                    dispatcher=deps.dispatcher,
+                    mass_change_fraction=deps.settings.guard_mass_change_fraction,
+                    mass_confirmed=action == "y",
                 )
+                if result.needs_mass_confirmation:
+                    await _edit(
+                        query,
+                        "<b>Large change.</b> This proposal would complete or move more than "
+                        f"{int(deps.settings.guard_mass_change_fraction * 100)}% of your open "
+                        "tasks. A misread page can do this. Confirm only if the proposal is right.",
+                        mass_confirm_keyboard(task_or_proposal_id),
+                    )
+                    return
                 text = (
                     f"Applied proposal #{task_or_proposal_id}."
                     if result.applied
                     else "That proposal was already resolved."
                 )
+                if result.skipped:
+                    text += f" {len(result.skipped)} change(s) skipped: task no longer open."
             elif action == "x":
                 cancelled = cancel_proposal(conn, task_or_proposal_id, clock=deps.clock)
                 text = (
@@ -466,11 +631,16 @@ def register_handlers(application: Any, deps: BotDeps) -> None:
     application.add_handler(CommandHandler("move", move_command, block=False))
     application.add_handler(CommandHandler("drop", drop_command, block=False))
     application.add_handler(CommandHandler("report", report_command, block=False))
+    application.add_handler(CommandHandler("status", status_command, block=False))
     application.add_handler(
         MessageHandler(filters.PHOTO | filters.Document.IMAGE, photo_message, block=False)
     )
     application.add_handler(
-        CallbackQueryHandler(callback_query, pattern=r"^(p:(c|x)|d:(done|tmr)):\d+$", block=False)
+        CallbackQueryHandler(
+            callback_query,
+            pattern=r"^((p:(c|x|y)|d:(done|tmr)):\d+|r:\d+:\d+:(i|n|c\d+))$",
+            block=False,
+        )
     )
 
 
@@ -479,8 +649,8 @@ def _validate_startup(settings: Settings) -> None:
         raise RuntimeError("ALLOWED_TELEGRAM_USER_IDS is empty; refusing to start")
     if settings.telegram_bot_token is None:
         raise RuntimeError("TELEGRAM_BOT_TOKEN is not set; see .env.example")
-    if settings.llm_provider.strip().lower() == "anthropic" and not settings.anthropic_api_key:
-        raise RuntimeError("ANTHROPIC_API_KEY is not set; see .env.example")
+    _ = settings.tz  # raises a readable error when TIMEZONE is not set
+    log_startup_warnings(validate_configuration(settings))
 
 
 async def _post_init(application: Any) -> None:
@@ -488,7 +658,7 @@ async def _post_init(application: Any) -> None:
     sender = TelegramMessageSender(application.bot, deps.settings.allowed_ids[0])
 
     def build_narrator(conn: sqlite3.Connection):
-        return make_narrator(deps.settings, conn, deps.clock)
+        return build_narrator(deps.settings, conn, deps.clock)
 
     scheduled = SchedulerDeps(
         settings=deps.settings,
@@ -519,7 +689,7 @@ def run_bot(settings: Settings) -> None:
         settings=settings,
         clock=clock,
         connect=lambda: connect(settings.database_path),
-        make_extractor=lambda connection: make_extractor(settings, connection, clock),
+        make_extractor=lambda connection: build_extractor(settings, connection, clock),
     )
     application = (
         ApplicationBuilder()

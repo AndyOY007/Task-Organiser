@@ -374,6 +374,22 @@ def set_proposal_status(
     return cursor.rowcount == 1
 
 
+def update_proposal_ops(
+    conn: sqlite3.Connection, proposal_id: int, ops_json: str, *, expected: str = "pending"
+) -> bool:
+    """Replace the stored operations of a proposal that is still pending."""
+    cursor = conn.execute(
+        "UPDATE proposals SET ops_json = ? WHERE id = ? AND status = ?",
+        (ops_json, proposal_id, expected),
+    )
+    return cursor.rowcount == 1
+
+
+def count_open_tasks(conn: sqlite3.Connection) -> int:
+    row = conn.execute("SELECT COUNT(*) FROM tasks WHERE status = 'open'").fetchone()
+    return int(row[0])
+
+
 def pending_proposals_before(conn: sqlite3.Connection, cutoff: str) -> list[Proposal]:
     rows = conn.execute(
         "SELECT * FROM proposals WHERE status = 'pending' AND created_at < ? ORDER BY id",
@@ -405,21 +421,46 @@ def record_llm_call(
     model: str,
     ok: bool,
     created_at: str,
+    slot: str = "",
+    provider: str = "",
+    structured_mode: str | None = None,
     input_tokens: int | None = None,
     output_tokens: int | None = None,
+    latency_ms: int | None = None,
     error: str | None = None,
 ) -> None:
     conn.execute(
         """
-        INSERT INTO llm_calls(purpose, model, input_tokens, output_tokens, ok, error, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO llm_calls(purpose, slot, provider, model, structured_mode, input_tokens,
+                              output_tokens, latency_ms, ok, error, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
-        (purpose, model, input_tokens, output_tokens, int(ok), error, created_at),
+        (
+            purpose,
+            slot,
+            provider,
+            model,
+            structured_mode,
+            input_tokens,
+            output_tokens,
+            latency_ms,
+            int(ok),
+            error,
+            created_at,
+        ),
     )
 
 
 def count_llm_calls_since(conn: sqlite3.Connection, since: str) -> int:
     row = conn.execute("SELECT COUNT(*) FROM llm_calls WHERE created_at >= ?", (since,)).fetchone()
+    return int(row[0])
+
+
+def count_llm_errors_since(conn: sqlite3.Connection, since: str, error: str) -> int:
+    row = conn.execute(
+        "SELECT COUNT(*) FROM llm_calls WHERE created_at >= ? AND ok = 0 AND error = ?",
+        (since, error),
+    ).fetchone()
     return int(row[0])
 
 

@@ -22,10 +22,11 @@ def _image(tmp_path: Path) -> Path:
 def _configure(tmp_path: Path, monkeypatch) -> Path:
     database = tmp_path / "cli.sqlite3"
     monkeypatch.setenv("DATABASE_PATH", str(database))
-    monkeypatch.setenv("LLM_PROVIDER", "fake")
+    monkeypatch.setenv("TIMEZONE", "UTC")
+    monkeypatch.setenv("EXTRACTOR_PROVIDER", "fake")
     monkeypatch.setenv("CONFIG_FILE", str(tmp_path / "missing.toml"))
     monkeypatch.setenv("CONVENTIONS_PATH", str(tmp_path / "missing.md"))
-    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    monkeypatch.delenv("ACK_REMOTE_LLM", raising=False)
     return database
 
 
@@ -90,19 +91,31 @@ def test_ingest_stores_pending_proposal_and_transcript_when_enabled(tmp_path, mo
 def test_migrate_command(tmp_path, monkeypatch, capsys):
     database = _configure(tmp_path, monkeypatch)
     assert cli.main(["migrate"]) == 0
-    assert "version: 1" in capsys.readouterr().out
+    assert "version: 2" in capsys.readouterr().out
     conn = connect(database)
     try:
-        assert migrate(conn) == 1
+        assert migrate(conn) == 2
     finally:
         conn.close()
 
 
 def test_missing_api_key_is_a_readable_error(tmp_path, monkeypatch, capsys):
     _configure(tmp_path, monkeypatch)
-    monkeypatch.setenv("LLM_PROVIDER", "anthropic")
+    monkeypatch.setenv("EXTRACTOR_PROVIDER", "anthropic")
+    monkeypatch.setenv("EXTRACTOR_MODEL", "some-model")
+    monkeypatch.setenv("ACK_REMOTE_LLM", "true")
+    monkeypatch.delenv("EXTRACTOR_API_KEY", raising=False)
     assert cli.main(["ingest", str(_image(tmp_path)), "--dry-run"]) == 1
-    assert "ANTHROPIC_API_KEY" in capsys.readouterr().err
+    assert "EXTRACTOR_API_KEY" in capsys.readouterr().err
+
+
+def test_remote_provider_without_acknowledgement_is_refused(tmp_path, monkeypatch, capsys):
+    _configure(tmp_path, monkeypatch)
+    monkeypatch.setenv("EXTRACTOR_PROVIDER", "anthropic")
+    monkeypatch.setenv("EXTRACTOR_MODEL", "some-model")
+    monkeypatch.setenv("EXTRACTOR_API_KEY", "not-a-real-secret")
+    assert cli.main(["ingest", str(_image(tmp_path)), "--dry-run"]) == 1
+    assert "ACK_REMOTE_LLM" in capsys.readouterr().err
 
 
 def test_run_starts_the_bot(tmp_path, monkeypatch):
@@ -120,14 +133,14 @@ def test_init_writes_env_and_initialises_database(tmp_path, monkeypatch, capsys)
         "DATABASE_PATH",
         "TIMEZONE",
         "ALLOWED_TELEGRAM_USER_IDS",
-        "LLM_PROVIDER",
+        "EXTRACTOR_PROVIDER",
         "TELEGRAM_BOT_TOKEN",
-        "ANTHROPIC_API_KEY",
+        "LLM_PROFILE",
     ):
         monkeypatch.delenv(key, raising=False)
     env_path = tmp_path / "configured.env"
     database = tmp_path / "init.sqlite3"
-    answers = iter(["UTC", str(database), "123", "fake"])
+    answers = iter(["UTC", str(database), "123", "5", "small"])
     monkeypatch.setattr("builtins.input", lambda _: next(answers))
     monkeypatch.setattr(cli, "getpass", lambda _: "")
 
@@ -136,17 +149,18 @@ def test_init_writes_env_and_initialises_database(tmp_path, monkeypatch, capsys)
     content = env_path.read_text(encoding="utf-8")
     assert 'TIMEZONE="UTC"' in content
     assert 'ALLOWED_TELEGRAM_USER_IDS="123"' in content
-    assert "ANTHROPIC_API_KEY" not in content
+    assert 'EXTRACTOR_PROVIDER="fake"' in content
+    assert "API_KEY" not in content
     assert env_path.stat().st_mode & 0o777 == 0o600
     conn = connect(database)
     try:
-        assert conn.execute("SELECT MAX(version) FROM schema_version").fetchone()[0] == 1
+        assert conn.execute("SELECT MAX(version) FROM schema_version").fetchone()[0] == 2
     finally:
         conn.close()
 
 
 def test_init_rejects_an_unknown_timezone(tmp_path, monkeypatch, capsys):
-    for key in ("TIMEZONE", "ALLOWED_TELEGRAM_USER_IDS", "LLM_PROVIDER"):
+    for key in ("TIMEZONE", "ALLOWED_TELEGRAM_USER_IDS", "EXTRACTOR_PROVIDER"):
         monkeypatch.delenv(key, raising=False)
     answers = iter(["Not/AZone"])
     monkeypatch.setattr("builtins.input", lambda _: next(answers))
@@ -187,3 +201,57 @@ def test_tasks_and_export_commands(tmp_path, monkeypatch, capsys):
     data = json.loads(output.read_text(encoding="utf-8"))
     assert data["tasks"][0]["title"] == "Listed task"
     assert isinstance(data["task_events"], list)
+
+
+def test_ingest_prints_guard_results_and_mass_change_and_notes(tmp_path, monkeypatch, capsys):
+    from taskscribe.core.models import CompleteTask
+
+    database = _configure(tmp_path, monkeypatch)
+    _add_task(database, "Call the dentist")
+    extractor = FakeExtractor(
+        [
+            ExtractionResult(
+                transcription="x water plants",
+                operations=[CompleteTask(task_id=1, evidence="x", source_text="x water plants")],
+                warnings=["3 open task(s) were left out of the model's context"],
+            )
+        ]
+    )
+    monkeypatch.setattr(cli, "_make_extractor", lambda *_: extractor)
+    assert cli.main(["ingest", str(_image(tmp_path)), "--dry-run"]) == 0
+    out = capsys.readouterr().out
+    assert "flag_ambiguous: page text does not resemble task #1" in out
+    assert "Guards fired:\n  - page text does not resemble task #1" in out
+    assert "Note: 3 open task(s) were left out" in out
+
+
+def test_ingest_reports_nothing_found(tmp_path, monkeypatch, capsys):
+    _configure(tmp_path, monkeypatch)
+    monkeypatch.setattr(cli, "_make_extractor", lambda *_: FakeExtractor())
+    assert cli.main(["ingest", str(_image(tmp_path)), "--dry-run"]) == 0
+    assert "Nothing found" in capsys.readouterr().out
+
+
+def test_provider_check_runs_against_the_fake_provider(tmp_path, monkeypatch, capsys):
+    database = _configure(tmp_path, monkeypatch)
+    assert cli.main(["provider-check"]) == 0
+    out = capsys.readouterr().out
+    assert "provider-check: slot=extractor provider=fake" in out
+    assert "connectivity and authentication: ok" in out and "Suggested settings" in out
+    conn = connect(database)
+    try:
+        purposes = {r[0] for r in conn.execute("SELECT purpose FROM llm_calls")}
+        assert purposes == {"provider_check"}
+    finally:
+        conn.close()
+
+
+def test_provider_check_refuses_a_remote_slot_without_acknowledgement(
+    tmp_path, monkeypatch, capsys
+):
+    _configure(tmp_path, monkeypatch)
+    monkeypatch.setenv("EXTRACTOR_PROVIDER", "anthropic")
+    monkeypatch.setenv("EXTRACTOR_MODEL", "m")
+    monkeypatch.setenv("EXTRACTOR_API_KEY", "k")
+    assert cli.main(["provider-check"]) == 1
+    assert "ACK_REMOTE_LLM" in capsys.readouterr().err

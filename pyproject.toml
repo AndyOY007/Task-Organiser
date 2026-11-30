@@ -10,8 +10,8 @@ readme = "README.md"
 requires-python = ">=3.11"
 license = { text = "MIT" }
 dependencies = [
-  "anthropic>=0.70",
   "apscheduler>=3.11,<4",
+  "httpx>=0.27",
   "Pillow>=10",
   "pydantic>=2",
   "pydantic-settings>=2",
@@ -21,7 +21,8 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-dev = ["pytest>=8", "pytest-asyncio>=0.24", "ruff>=0.6"]
+anthropic = ["anthropic>=0.70"]
+dev = ["anthropic>=0.70", "pytest>=8", "pytest-asyncio>=0.24", "ruff>=0.6"]
 
 [project.scripts]
 taskscribe = "taskscribe.cli:main"
@@ -30,11 +31,18 @@ taskscribe = "taskscribe.cli:main"
 where = ["src"]
 
 [tool.setuptools.package-data]
-taskscribe = ["migrations/*.sql", "prompts/*.md"]
+taskscribe = [
+  "migrations/*.sql",
+  "adapters/llm/prompts/*.md",
+  "adapters/llm/prompts/*.txt",
+  "adapters/llm/prompts/examples/*.md",
+  "adapters/llm/presets.toml",
+]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["src"]
+asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 filterwarnings = ["error::DeprecationWarning"]
 

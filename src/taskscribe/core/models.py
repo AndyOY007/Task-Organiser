@@ -57,6 +57,8 @@ class ExtractionContext(BaseModel):
     timezone: str
     open_tasks: list[OpenTaskRef]
     conventions: str
+    glossary: str = ""
+    omitted_tasks: int = 0
 
 
 class ImageInput(BaseModel):
@@ -100,10 +102,21 @@ class AddNote(StrictModel):
 
 
 class FlagAmbiguous(StrictModel):
+    """The operation could not be decided; the user resolves it in the confirm step.
+
+    The ``intended_*`` fields are filled by code when a guard converts an operation, so a
+    one-tap resolution can restore what the model meant. ``resolved`` is set to ``ignored``
+    when the user dismisses the flag; the operation stays in place so list indices are stable.
+    """
+
     op: Literal["flag_ambiguous"] = "flag_ambiguous"
     source_text: str
     reason: str
     candidate_task_ids: list[int] = Field(default_factory=list)
+    intended: Literal["create_task", "complete_task", "reschedule_task"] | None = None
+    intended_title: str | None = None
+    intended_due_date: date | None = None
+    resolved: Literal["ignored"] | None = None
 
 
 Operation = Annotated[
@@ -112,9 +125,23 @@ Operation = Annotated[
 ]
 
 
-class ExtractionResult(StrictModel):
+class ExtractionPayload(StrictModel):
+    """What the model returns. The JSON schema sent to providers is generated from this."""
+
     transcription: str
     operations: list[Operation]
+
+
+class Usage(BaseModel):
+    """Token usage as reported by the provider; ``None`` when it does not report it."""
+
+    input_tokens: int | None = None
+    output_tokens: int | None = None
+
+
+class ExtractionResult(ExtractionPayload):
+    usage: Usage | None = None
+    warnings: list[str] = Field(default_factory=list)
 
 
 class Upload(BaseModel):

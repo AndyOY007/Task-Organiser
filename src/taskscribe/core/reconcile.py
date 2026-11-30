@@ -10,10 +10,8 @@ from rapidfuzz import fuzz
 from taskscribe.core.models import (
     CreateTask,
     DueDateSource,
-    FlagAmbiguous,
     OpenTaskRef,
     Operation,
-    RescheduleTask,
 )
 
 DEFAULT_MATCH_THRESHOLD = 92
@@ -68,11 +66,3 @@ def apply_date_defaults(
         else:
             result.append(operation)
     return result
-
-
-def ambiguous_for_past_date(operation: CreateTask | RescheduleTask) -> FlagAmbiguous:
-    return FlagAmbiguous(
-        source_text=operation.source_text,
-        reason="date in the past",
-        candidate_task_ids=[operation.task_id] if isinstance(operation, RescheduleTask) else [],
-    )

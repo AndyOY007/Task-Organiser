@@ -1,212 +1,176 @@
-"""Anthropic vision extractor. Only this adapter imports the Anthropic SDK."""
+"""Anthropic provider (the upgrade path), optional extra: ``pip install taskscribe[anthropic]``.
+
+The SDK is imported lazily so the base install does not need it. This provider is UNVERIFIED
+against the live API until someone runs ``taskscribe provider-check`` with a real key; it is
+tested only against mocked SDK responses.
+"""
 
 from __future__ import annotations
 
-import asyncio
-import json
-import sqlite3
-import time
-from collections.abc import Callable, Sequence
-from datetime import UTC, datetime
+import base64
+import inspect
 from typing import Any
 
-from anthropic import (
-    Anthropic,
-    APIConnectionError,
-    APIError,
-    APIStatusError,
-    APITimeoutError,
-    AuthenticationError,
-    OverloadedError,
-    RateLimitError,
-    transform_schema,
+from pydantic import SecretStr
+
+from taskscribe.adapters.llm.base import (
+    ChatRequest,
+    ChatResponse,
+    ConfigError,
+    ContextTooLarge,
+    MalformedOutput,
+    ProviderCapabilities,
+    ProviderRefused,
+    ProviderUnavailable,
+    QuotaExhausted,
+    RateLimited,
 )
-from pydantic import SecretStr, ValidationError
+from taskscribe.core.models import Usage
 
-from taskscribe.adapters.llm.base import ExtractionError, LlmCallLimitError
-from taskscribe.adapters.llm.prompt import build_messages, build_system_prompt
-from taskscribe.core.clock import Clock
-from taskscribe.core.db import transaction
-from taskscribe.core.models import ExtractionContext, ExtractionResult, ImageInput
-from taskscribe.core.repo import count_llm_calls_since, record_llm_call
-
-TOOL_NAME = "submit_extraction"
-MAX_ATTEMPTS = 3
-BACKOFF_SECONDS = (0.5, 1.0, 2.0)
-_TRANSIENT_ERRORS = (APITimeoutError, APIConnectionError, RateLimitError, OverloadedError)
+_TOOL_INSTRUCTION = (
+    "\n\nAnswer by calling the tool `{name}` exactly once with the complete result as its input."
+)
 
 
-def _token_count(usage: Any, name: str) -> int | None:
-    value = getattr(usage, name, None)
-    if value is None and isinstance(usage, dict):
-        value = usage.get(name)
-    return int(value) if isinstance(value, (int, float)) else None
+def _retry_after(exc: Any) -> float | None:
+    headers = getattr(getattr(exc, "response", None), "headers", None)
+    value = headers.get("retry-after") if headers is not None else None
+    try:
+        return max(float(value), 0.0) if value is not None else None
+    except (TypeError, ValueError):
+        return None
 
 
-def _friendly_error(exc: Exception) -> str:
-    if isinstance(exc, AuthenticationError):
-        return "the LLM API key was rejected; check ANTHROPIC_API_KEY"
-    if isinstance(exc, RateLimitError):
-        return "the LLM rate limit was reached; try again later"
-    if isinstance(exc, OverloadedError):
-        return "the LLM provider is overloaded; try again later"
-    if isinstance(exc, APITimeoutError):
-        return "the LLM request timed out; try again"
-    if isinstance(exc, APIConnectionError):
-        return "could not connect to the LLM provider"
+def map_sdk_error(exc: Exception) -> Exception:
+    """Translate an SDK exception into the model layer's error hierarchy."""
+    from anthropic import APIError, APIStatusError
+
     if isinstance(exc, APIStatusError):
-        return f"the LLM provider returned HTTP {exc.status_code}"
-    return "the LLM request failed"
+        status = exc.status_code
+        message = str(getattr(exc, "message", "")).lower()
+        if status == 429:
+            return RateLimited("the provider's rate limit was reached", _retry_after(exc))
+        if status == 402 or "credit balance" in message:
+            return QuotaExhausted("the account has no remaining credit; check your billing")
+        if status in (401, 403):
+            return ConfigError("the API key was rejected; check EXTRACTOR_API_KEY and its slot")
+        if status == 404:
+            return ConfigError("the model was not found; check the MODEL setting")
+        if status == 413 or (status == 400 and ("too long" in message or "too large" in message)):
+            return ContextTooLarge("the request is too large for this model")
+        if status == 400 or status == 422:
+            return MalformedOutput(f"the provider rejected the request (HTTP {status})")
+        return ProviderUnavailable(f"the provider returned HTTP {status}")
+    if isinstance(exc, APIError):  # timeouts and connection failures
+        return ProviderUnavailable("could not reach the provider")
+    return exc
 
 
-class AnthropicExtractor:
-    """Calls a configured Sonnet-class model with one strict extraction tool."""
+class AnthropicChat:
+    """``ChatModel`` over the official Anthropic SDK."""
+
+    provider = "anthropic"
 
     def __init__(
         self,
         *,
-        api_key: str | SecretStr | None,
         model: str,
-        conn: sqlite3.Connection,
-        clock: Clock,
-        max_calls_per_day: int,
+        api_key: str | SecretStr | None,
+        capabilities: ProviderCapabilities,
         client: Any | None = None,
-        sleep: Callable[[float], None] = time.sleep,
-        max_attempts: int = MAX_ATTEMPTS,
-        max_tokens: int = 4096,
     ) -> None:
         if not model:
-            raise ValueError("LLM_MODEL must not be empty")
-        if max_calls_per_day < 1:
-            raise ValueError("LLM_MAX_CALLS_PER_DAY must be at least 1")
-        if max_attempts < 2:
-            raise ValueError("at least two attempts are needed for one schema retry")
-        self.conn = conn
-        self.clock = clock
+            raise ConfigError("MODEL is required; model names come from configuration only")
         self.model = model
-        self.max_calls_per_day = max_calls_per_day
-        self.sleep = sleep
-        self.max_attempts = max_attempts
-        self.max_tokens = max_tokens
+        self.capabilities = capabilities
         if client is None:
             key = api_key.get_secret_value() if isinstance(api_key, SecretStr) else api_key
             if not key:
-                raise ExtractionError("ANTHROPIC_API_KEY is not set; see .env.example")
-            client = Anthropic(api_key=key)
-        self.client = client
-
-    def _check_budget(self) -> None:
-        now = self.clock.now().astimezone(UTC)
-        since = datetime(now.year, now.month, now.day, tzinfo=UTC).isoformat()
-        used = count_llm_calls_since(self.conn, since)
-        if used >= self.max_calls_per_day:
-            raise LlmCallLimitError(
-                f"daily LLM call limit reached ({self.max_calls_per_day}); try again tomorrow"
-            )
-
-    def _log_call(self, *, ok: bool, error: str | None = None, usage: Any = None) -> None:
-        with transaction(self.conn):
-            record_llm_call(
-                self.conn,
-                purpose="extract",
-                model=self.model,
-                ok=ok,
-                created_at=self.clock.now().isoformat(),
-                input_tokens=_token_count(usage, "input_tokens"),
-                output_tokens=_token_count(usage, "output_tokens"),
-                error=error,
-            )
-
-    def _parse_response(self, response: Any) -> tuple[ExtractionResult | None, str | None]:
-        blocks = getattr(response, "content", []) or []
-        tool = next(
-            (
-                block
-                for block in blocks
-                if getattr(block, "type", None) == "tool_use"
-                and getattr(block, "name", None) == TOOL_NAME
-            ),
-            None,
-        )
-        if tool is None:
-            raise ExtractionError("the model returned no extraction data; try again")
-        raw = getattr(tool, "input", None)
-        if isinstance(raw, str):
+                raise ConfigError("an API key is required for the anthropic provider")
             try:
-                raw = json.loads(raw)
-            except json.JSONDecodeError:
-                return None, "tool input was not valid JSON"
-        try:
-            return ExtractionResult.model_validate(raw), None
-        except ValidationError as exc:
-            fields = sorted(
-                {
-                    ".".join(str(part) for part in item["loc"])
-                    for item in exc.errors()
-                    if item.get("loc")
-                }
-            )
-            detail = ", ".join(fields[:8]) or "unknown fields"
-            return None, f"invalid fields: {detail}"
+                from anthropic import AsyncAnthropic
+            except ImportError as exc:
+                raise ConfigError(
+                    "the anthropic provider needs the optional extra: "
+                    "pip install taskscribe[anthropic]"
+                ) from exc
+            # Retries are handled once, in ManagedChat, so the SDK's own retries are off.
+            client = AsyncAnthropic(api_key=key, max_retries=0)
+        self._client = client
 
-    def _tool(self) -> dict:
-        # Sonnet 5.5 rejects forced tool choice, so use auto plus strict schema
-        # validation in this adapter and in pydantic.
-        return {
-            "name": TOOL_NAME,
-            "description": "Return the transcription and validated operations for the page.",
-            "input_schema": transform_schema(ExtractionResult),
-            "strict": True,
-        }
-
-    async def extract(
-        self, images: Sequence[ImageInput], context: ExtractionContext
-    ) -> ExtractionResult:
-        self._check_budget()
-        messages = build_messages(images, context)
+    def _kwargs(self, request: ChatRequest) -> dict[str, Any]:
+        content: list[dict[str, Any]] = [
+            {
+                "type": "image",
+                "source": {
+                    "type": "base64",
+                    "media_type": image.media_type,
+                    "data": base64.b64encode(image.data).decode("ascii"),
+                },
+            }
+            for image in request.images
+        ]
+        content.append({"type": "text", "text": request.user})
         kwargs: dict[str, Any] = {
             "model": self.model,
-            "max_tokens": self.max_tokens,
-            "system": build_system_prompt(conventions=context.conventions),
-            "messages": messages,
-            "tools": [self._tool()],
-            "tool_choice": {"type": "auto"},
+            "max_tokens": request.max_tokens,
+            "system": request.system,
+            "messages": [{"role": "user", "content": content}],
         }
-        validation_retried = False
-        for attempt in range(self.max_attempts):
-            self._check_budget()
-            try:
-                response = await asyncio.to_thread(self.client.messages.create, **kwargs)
-            except _TRANSIENT_ERRORS as exc:
-                self._log_call(ok=False, error=type(exc).__name__)
-                if attempt + 1 >= self.max_attempts:
-                    raise ExtractionError(_friendly_error(exc)) from exc
-                delay = BACKOFF_SECONDS[min(attempt, len(BACKOFF_SECONDS) - 1)]
-                await asyncio.to_thread(self.sleep, delay)
-                continue
-            except APIError as exc:
-                self._log_call(ok=False, error=type(exc).__name__)
-                raise ExtractionError(_friendly_error(exc)) from exc
+        if request.mode == "tool" and request.schema is not None:
+            kwargs["system"] += _TOOL_INSTRUCTION.format(name=request.schema_name)
+            kwargs["tools"] = [
+                {
+                    "name": request.schema_name,
+                    "description": "Return the result as structured input.",
+                    "input_schema": request.schema,
+                }
+            ]
+            # Current documentation says some Claude models reject forced tool choice, so use
+            # "auto" and rely on the instruction above plus validation and retry in code.
+            kwargs["tool_choice"] = {"type": "auto"}
+        return kwargs
 
-            try:
-                extracted, problem = self._parse_response(response)
-            except ExtractionError:
-                self._log_call(
-                    ok=False, error="no_tool_use", usage=getattr(response, "usage", None)
-                )
+    @staticmethod
+    def _usage(response: Any) -> Usage | None:
+        usage = getattr(response, "usage", None)
+        if usage is None:
+            return None
+        input_tokens = getattr(usage, "input_tokens", None)
+        output_tokens = getattr(usage, "output_tokens", None)
+        if not isinstance(input_tokens, int) and not isinstance(output_tokens, int):
+            return None
+        return Usage(
+            input_tokens=input_tokens if isinstance(input_tokens, int) else None,
+            output_tokens=output_tokens if isinstance(output_tokens, int) else None,
+        )
+
+    async def complete(self, request: ChatRequest) -> ChatResponse:
+        if request.images and not self.capabilities.vision:
+            raise ConfigError("this slot is not configured for vision; set CAPS_VISION=true")
+        try:
+            result = self._client.messages.create(**self._kwargs(request))
+            response = await result if inspect.isawaitable(result) else result
+        except Exception as exc:
+            mapped = map_sdk_error(exc)
+            if mapped is exc:
                 raise
-            if problem is None:
-                assert extracted is not None
-                self._log_call(ok=True, usage=getattr(response, "usage", None))
-                return extracted
-
-            self._log_call(ok=False, error="invalid_schema", usage=getattr(response, "usage", None))
-            if validation_retried:
-                raise ExtractionError("the model returned invalid operations twice")
-            validation_retried = True
-            note = (
-                f"Your previous result was rejected: {problem}. "
-                "Return one corrected submit_extraction tool call."
-            )
-            messages[-1]["content"][-1]["text"] += "\n\n" + note
-        raise ExtractionError("extraction did not succeed")  # pragma: no cover - loop exits above
+            raise mapped from exc
+        if getattr(response, "stop_reason", None) == "refusal":
+            raise ProviderRefused("the model declined to answer this request")
+        usage = self._usage(response)
+        blocks = getattr(response, "content", None) or []
+        for block in blocks:
+            if getattr(block, "type", None) == "tool_use" and (
+                getattr(block, "name", None) == request.schema_name
+            ):
+                data = getattr(block, "input", None)
+                if isinstance(data, dict):
+                    return ChatResponse(parsed=data, usage=usage)
+                return ChatResponse(text=str(data) if data is not None else None, usage=usage)
+        text = "".join(
+            getattr(block, "text", "") or ""
+            for block in blocks
+            if getattr(block, "type", None) == "text"
+        )
+        return ChatResponse(text=text or None, usage=usage)

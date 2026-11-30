@@ -101,7 +101,12 @@ def test_failed_upload_can_be_retried_without_second_hash(conn, clock):
     assert conn.execute("SELECT status FROM uploads").fetchone()[0] == "failed"
 
     result = asyncio.run(
-        ingest_images(conn, [_image()], extractor=FakeExtractor([_result()]), **kwargs)
+        ingest_images(
+            conn,
+            [_image()],
+            extractor=FakeExtractor([_result(AddNote(body="n", source_text="n"))]),
+            **kwargs,
+        )
     )
     assert result.proposal_id is not None
     assert conn.execute("SELECT COUNT(*) FROM uploads").fetchone()[0] == 1
@@ -109,7 +114,12 @@ def test_failed_upload_can_be_retried_without_second_hash(conn, clock):
 
 def test_transcript_is_stored_only_when_enabled(conn, clock):
     kwargs = dict(
-        extractor=FakeExtractor([_result(AddNote(body="note", source_text="note"))]),
+        extractor=FakeExtractor(
+            [
+                _result(AddNote(body="note", source_text="note")),
+                _result(AddNote(body="note two", source_text="note two")),
+            ]
+        ),
         context=_context(conn, clock),
         clock=clock,
         working_days=WORKING_DAYS,

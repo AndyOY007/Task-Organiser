@@ -16,7 +16,7 @@ from taskscribe.adapters.telegram.render import esc, flat, paginate
 from taskscribe.config import Settings
 from taskscribe.core.db import transaction
 from taskscribe.core.events import EventDispatcher
-from taskscribe.core.models import CreateTask, ExtractionResult
+from taskscribe.core.models import AddNote, CreateTask, ExtractionResult
 from taskscribe.core.repo import create_task
 
 ALLOWED_ID = 123
@@ -43,13 +43,13 @@ def settings(tmp_path):
         timezone="UTC",
         conventions_path=tmp_path / "missing.md",
         allowed_telegram_user_ids=str(ALLOWED_ID),
-        llm_provider="fake",
+        extractor_provider="fake",
     )
 
 
 @pytest.fixture
 def extractor():
-    return FakeExtractor()
+    return FakeExtractor(default_operations=[AddNote(body="note", source_text="note")])
 
 
 @pytest.fixture
@@ -269,7 +269,9 @@ async def test_album_is_one_upload_and_one_extraction_call(conn, deps, extractor
 
 @pytest.mark.asyncio
 async def test_bad_page_is_reported_without_aborting_the_others(conn, deps, extractor):
-    extractor.results.append(ExtractionResult(transcription="page", operations=[]))
+    extractor.results.append(
+        ExtractionResult(transcription="page", operations=[AddNote(body="n", source_text="n")])
+    )
     context = _context(deps)
     context.bot.get_file = AsyncMock(side_effect=[_file(RuntimeError("bad")), _file(_jpeg())])
     first = _message(photo=[SimpleNamespace(file_id="a")], media_group_id="mixed")
@@ -315,3 +317,259 @@ def test_startup_refuses_empty_allowlist(settings):
     settings.allowed_telegram_user_ids = ""
     with pytest.raises(RuntimeError, match="ALLOWED_TELEGRAM_USER_IDS"):
         telegram_bot._validate_startup(settings)
+
+
+# ------------------------------------------------------ status, flags, mass change
+
+
+NOW_ISO = "2026-01-05T08:00:00+00:00"
+
+
+@pytest.mark.asyncio
+async def test_status_shows_pipeline_models_privacy_and_calls_used(conn, deps):
+    from taskscribe.adapters.llm.base import ChatRequest
+    from taskscribe.adapters.llm.fake import FakeChat
+    from taskscribe.adapters.llm.throttle import ManagedChat
+
+    managed = ManagedChat(
+        FakeChat(), slot="extractor", conn=conn, clock=deps.clock, max_calls_per_day=20
+    )
+    await managed.complete(ChatRequest(system="s", user="u"))
+    update = _message(text="/status")
+    await telegram_bot.status_command(update, _context(deps))
+    text = update.effective_message.reply_text.await_args.args[0]
+    assert "pipeline: single" in text
+    assert "extractor: fake / - / mode auto / local" in text
+    assert "data: stays on this machine" in text
+    assert "model calls today: 1 of 20" in text
+
+
+@pytest.mark.asyncio
+async def test_status_says_plainly_when_data_leaves_the_machine(conn, deps):
+    deps.settings = deps.settings.model_copy(
+        update=dict(
+            extractor_provider="anthropic",
+            extractor_model="some-model",
+            extractor_api_key="not-a-real-secret",
+        )
+    )
+    update = _message(text="/status")
+    await telegram_bot.status_command(update, _context(deps))
+    text = update.effective_message.reply_text.await_args.args[0]
+    assert "REMOTE" in text and "LEAVE this machine" in text
+    assert "not-a-real-secret" not in text
+
+
+@pytest.mark.asyncio
+async def test_status_from_a_stranger_gets_nothing(deps):
+    update = _message(user_id=999, text="/status")
+    await telegram_bot.status_command(update, _context(deps))
+    assert update.effective_message.reply_text.await_count == 0
+
+
+async def _upload(deps, extractor, operations, conn):
+    extractor.results.append(ExtractionResult(transcription="page", operations=operations))
+    context = _context(deps)
+    context.bot.get_file = AsyncMock(return_value=_file(_jpeg()))
+    update = _message(photo=[SimpleNamespace(file_id="f")])
+    await telegram_bot.photo_message(update, context)
+    return context, update
+
+
+def _buttons(update):
+    markup = update.effective_message.reply_text.await_args.kwargs["reply_markup"]
+    return [button.callback_data for row in markup.inline_keyboard for button in row]
+
+
+@pytest.mark.asyncio
+async def test_flagged_operation_gets_one_tap_resolution_buttons(conn, deps, extractor):
+    with transaction(conn):
+        task, _ = create_task(conn, title="Call the dentist", now=NOW_ISO)
+    from taskscribe.core.models import CompleteTask
+
+    context, update = await _upload(
+        deps,
+        extractor,
+        [CompleteTask(task_id=task.id, evidence="x", source_text="x water the plants")],
+        conn,
+    )
+    text = update.effective_message.reply_text.await_args.args[0]
+    assert "does not resemble task" in text and "from: x water the plants" in text
+    data = _buttons(update)
+    assert f"r:1:0:c{task.id}" in data and "r:1:0:n" in data and "r:1:0:i" in data
+    assert "p:c:1" in data and "p:x:1" in data
+
+
+@pytest.mark.asyncio
+async def test_resolving_a_flag_edits_the_message_and_a_second_tap_is_a_noop(conn, deps, extractor):
+    with transaction(conn):
+        task, _ = create_task(conn, title="Call the dentist", now=NOW_ISO)
+        for other in ("Water plants", "Pay rent", "Book flights"):
+            create_task(conn, title=other, now=NOW_ISO)
+    from taskscribe.core.models import CompleteTask
+
+    context, _ = await _upload(
+        deps,
+        extractor,
+        [CompleteTask(task_id=task.id, evidence="x", source_text="x water the plants")],
+        conn,
+    )
+    first = _callback(data=f"r:1:0:c{task.id}")
+    await telegram_bot.callback_query(first, context)
+    edited = first.callback_query.edit_message_text.await_args.kwargs
+    assert "complete_task" in edited["text"] and "flag_ambiguous" not in edited["text"]
+    assert not any(
+        d.startswith("r:")
+        for row in edited["reply_markup"].inline_keyboard
+        for d in [b.callback_data for b in row]
+    )
+
+    second = _callback(data=f"r:1:0:c{task.id}")
+    await telegram_bot.callback_query(second, context)
+    assert "already resolved" in second.callback_query.answer.await_args.args[0]
+    assert second.callback_query.edit_message_text.await_count == 0
+
+    await telegram_bot.callback_query(_callback(data="p:c:1"), context)
+    assert conn.execute("SELECT status FROM tasks WHERE id = ?", (task.id,)).fetchone()[0] == "done"
+
+
+@pytest.mark.asyncio
+async def test_unresolved_flags_change_nothing_on_confirm(conn, deps, extractor):
+    from taskscribe.core.models import CompleteTask
+
+    context, _ = await _upload(
+        deps, extractor, [CompleteTask(task_id=999, evidence="x", source_text="x ghost")], conn
+    )
+    await telegram_bot.callback_query(_callback(data="p:c:1"), context)
+    assert conn.execute("SELECT COUNT(*) FROM task_events").fetchone()[0] == 0
+
+
+@pytest.mark.asyncio
+async def test_flag_buttons_from_strangers_are_ignored(conn, deps, extractor):
+    from taskscribe.core.models import CompleteTask
+
+    context, _ = await _upload(
+        deps, extractor, [CompleteTask(task_id=999, evidence="x", source_text="x ghost")], conn
+    )
+    stranger = _callback(user_id=999, data="r:1:0:i")
+    await telegram_bot.callback_query(stranger, context)
+    assert stranger.callback_query.answer.await_count == 0
+    ops = conn.execute("SELECT ops_json FROM proposals").fetchone()[0]
+    assert '"resolved":null' in ops
+
+
+@pytest.mark.asyncio
+async def test_mass_change_warns_and_needs_a_second_tap(conn, deps, extractor):
+    from taskscribe.core.models import CompleteTask
+
+    with transaction(conn):
+        tasks = [create_task(conn, title=f"Task {n}", now=NOW_ISO)[0] for n in range(4)]
+    context, update = await _upload(
+        deps,
+        extractor,
+        [
+            CompleteTask(task_id=t.id, evidence="x", source_text=f"x Task {n}")
+            for n, t in enumerate(tasks[:3])
+        ],
+        conn,
+    )
+    assert "Large change" in update.effective_message.reply_text.await_args.args[0]
+
+    first = _callback(data="p:c:1")
+    await telegram_bot.callback_query(first, context)
+    shown = first.callback_query.edit_message_text.await_args.kwargs
+    assert "Large change" in shown["text"]
+    assert [b.callback_data for row in shown["reply_markup"].inline_keyboard for b in row] == [
+        "p:y:1",
+        "p:x:1",
+    ]
+    assert conn.execute("SELECT COUNT(*) FROM tasks WHERE status = 'done'").fetchone()[0] == 0
+
+    await telegram_bot.callback_query(_callback(data="p:y:1"), context)
+    assert conn.execute("SELECT COUNT(*) FROM tasks WHERE status = 'done'").fetchone()[0] == 3
+    again = _callback(data="p:y:1")
+    await telegram_bot.callback_query(again, context)
+    assert "already resolved" in again.callback_query.edit_message_text.await_args.kwargs["text"]
+
+
+@pytest.mark.asyncio
+async def test_zero_operations_is_reported_as_nothing_found_and_resend_is_allowed(
+    conn, deps, extractor
+):
+    extractor.results.append(ExtractionResult(transcription="page", operations=[]))
+    context = _context(deps)
+    context.bot.get_file = AsyncMock(return_value=_file(_jpeg()))
+    update = _message(photo=[SimpleNamespace(file_id="f")])
+    await telegram_bot.photo_message(update, context)
+    assert "Nothing found" in update.effective_message.reply_text.await_args.args[0]
+    assert conn.execute("SELECT COUNT(*) FROM proposals").fetchone()[0] == 0
+    assert conn.execute("SELECT status FROM uploads").fetchone()[0] == "failed"
+
+    again = _message(photo=[SimpleNamespace(file_id="f")])
+    await telegram_bot.photo_message(again, context)  # same image: allowed because it failed
+    assert "Proposal #" in again.effective_message.reply_text.await_args.args[0]
+
+
+@pytest.mark.parametrize(
+    ("error", "needle"),
+    [
+        ("RateLimited", "about 31 seconds"),
+        ("QuotaExhausted", "tomorrow"),
+        ("ProviderUnavailable", "could not be reached"),
+        ("MalformedOutput", "unusable"),
+        ("ContextTooLarge", "too large"),
+        ("ProviderRefused", "declined"),
+        ("ConfigError", "needs fixing"),
+    ],
+)
+def test_every_failure_has_a_plain_message_saying_what_to_do(error, needle):
+    from taskscribe.adapters.llm import base
+
+    cls = getattr(base, error)
+    exc = cls("x", 30.0) if error == "RateLimited" else cls("x")
+    message = telegram_bot.failure_message(exc)
+    assert needle in message
+    assert "Traceback" not in message
+
+
+@pytest.mark.asyncio
+async def test_failed_extraction_replies_and_leaves_the_image_resendable(conn, deps, extractor):
+    from taskscribe.adapters.llm.base import RateLimited
+
+    async def boom(images, context):
+        raise RateLimited("slow", 20.0)
+
+    extractor.extract = boom
+    context = _context(deps)
+    context.bot.get_file = AsyncMock(return_value=_file(_jpeg()))
+    update = _message(photo=[SimpleNamespace(file_id="f")])
+    await telegram_bot.photo_message(update, context)
+    reply = update.effective_message.reply_text.await_args.args[0]
+    assert "rate limiting" in reply and "send the same photo again" in reply
+    assert conn.execute("SELECT status FROM uploads").fetchone()[0] == "failed"
+    assert conn.execute("SELECT COUNT(*) FROM task_events").fetchone()[0] == 0
+
+
+def test_startup_refuses_remote_provider_without_acknowledgement():
+    from taskscribe.adapters.llm.base import ConfigError
+
+    base = dict(
+        _env_file=None,
+        timezone="UTC",
+        telegram_bot_token="t",
+        allowed_telegram_user_ids="1",
+        extractor_provider="anthropic",
+        extractor_model="m",
+        extractor_api_key="k",
+    )
+    with pytest.raises(ConfigError, match="ACK_REMOTE_LLM"):
+        telegram_bot._validate_startup(Settings(**base))
+    telegram_bot._validate_startup(Settings(**base, ack_remote_llm=True))
+
+
+def test_startup_refuses_empty_allowlist_and_missing_timezone():
+    base = dict(_env_file=None, telegram_bot_token="t", extractor_provider="fake")
+    with pytest.raises(RuntimeError, match="ALLOWED_TELEGRAM_USER_IDS"):
+        telegram_bot._validate_startup(Settings(**base, timezone="UTC"))
+    with pytest.raises(ValueError, match="TIMEZONE"):
+        telegram_bot._validate_startup(Settings(**base, allowed_telegram_user_ids="1"))

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import sqlite3
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date
 
 from pydantic import TypeAdapter, ValidationError
@@ -12,6 +12,7 @@ from pydantic import TypeAdapter, ValidationError
 from taskscribe.core.clock import Clock
 from taskscribe.core.db import transaction
 from taskscribe.core.events import Event, EventDispatcher, default_dispatcher
+from taskscribe.core.guards import GuardConfig, GuardOutcome, exceeds_mass_change, run_guards
 from taskscribe.core.models import (
     AddNote,
     CompleteTask,
@@ -22,14 +23,11 @@ from taskscribe.core.models import (
     RescheduleTask,
     Task,
 )
-from taskscribe.core.reconcile import (
-    DEFAULT_MATCH_THRESHOLD,
-    ambiguous_for_past_date,
-    match_open_task,
-)
+from taskscribe.core.reconcile import next_working_day
 from taskscribe.core.repo import (
     add_note,
     complete_task,
+    count_open_tasks,
     create_proposal,
     create_task,
     create_upload,
@@ -37,11 +35,13 @@ from taskscribe.core.repo import (
     find_pending_proposal_for_upload,
     find_upload_by_hash,
     get_proposal,
+    get_task,
     move_due_date,
     pending_proposals_before,
     reset_upload,
     set_proposal_status,
     set_upload_status,
+    update_proposal_ops,
 )
 
 _OPERATIONS_ADAPTER = TypeAdapter(list[Operation])
@@ -55,6 +55,23 @@ class DuplicateUploadError(ValueError):
 class ApplyResult:
     applied: bool
     events: list[Event]
+    skipped: list[Operation] = field(default_factory=list)
+    needs_mass_confirmation: bool = False
+
+
+def check_operations(
+    operations: Sequence[Operation | dict],
+    open_tasks: Sequence[Task],
+    today: date,
+    *,
+    config: GuardConfig | None = None,
+) -> GuardOutcome:
+    """Run every guard on model output without mutating anything; report what fired."""
+    parsed: list[Operation] = [
+        TypeAdapter(Operation).validate_python(raw) if isinstance(raw, dict) else raw
+        for raw in operations
+    ]
+    return run_guards(parsed, open_tasks, today, config)
 
 
 def validate_operations(
@@ -62,53 +79,10 @@ def validate_operations(
     open_tasks: Sequence[Task],
     today: date,
     *,
-    match_threshold: int = DEFAULT_MATCH_THRESHOLD,
+    config: GuardConfig | None = None,
 ) -> list[Operation]:
-    """Sanitise model output against database state without mutating anything."""
-    parsed: list[Operation] = []
-    for raw in operations:
-        operation = (
-            raw if not isinstance(raw, dict) else TypeAdapter(Operation).validate_python(raw)
-        )
-        parsed.append(_validate_one(operation, open_tasks, today, match_threshold))
-    return parsed
-
-
-def _validate_one(
-    operation: Operation,
-    open_tasks: Sequence[Task],
-    today: date,
-    match_threshold: int,
-) -> Operation:
-    if isinstance(operation, CreateTask):
-        if operation.due_date is not None and operation.due_date < today:
-            return ambiguous_for_past_date(operation)
-        candidate = match_open_task(
-            operation.title,
-            [task for task in open_tasks if task.due_date is None or task.due_date >= today],
-            match_threshold,
-        )
-        if candidate is not None:
-            return FlagAmbiguous(
-                source_text=operation.source_text,
-                reason="possible existing task",
-                candidate_task_ids=[candidate.id],
-            )
-        return operation
-
-    if isinstance(operation, (CompleteTask, RescheduleTask)):
-        known = {task.id: task for task in open_tasks if task.status == "open"}
-        if operation.task_id not in known:
-            return FlagAmbiguous(
-                source_text=operation.source_text,
-                reason="unknown task id",
-                candidate_task_ids=[operation.task_id],
-            )
-        if isinstance(operation, RescheduleTask) and operation.new_due_date < today:
-            return ambiguous_for_past_date(operation)
-        return operation
-
-    return operation
+    """Sanitise model output against database state; offending operations become flags."""
+    return check_operations(operations, open_tasks, today, config=config).operations
 
 
 def _apply_in_transaction(
@@ -118,9 +92,20 @@ def _apply_in_transaction(
     now: str,
     source: str,
     upload_id: int | None,
-) -> list[Event]:
+) -> tuple[list[Event], list[Operation]]:
+    """Apply operations; ones whose task is no longer open are skipped, not fatal.
+
+    State may have changed between proposal and confirmation (a /done, a button), so
+    a stale operation must not roll back the rest of the proposal.
+    """
     events: list[Event] = []
+    skipped: list[Operation] = []
     for operation in operations:
+        if isinstance(operation, (CompleteTask, RescheduleTask)):
+            task = get_task(conn, operation.task_id)
+            if task is None or task.status != "open":
+                skipped.append(operation)
+                continue
         if isinstance(operation, CreateTask):
             _, event = create_task(
                 conn,
@@ -157,7 +142,7 @@ def _apply_in_transaction(
             continue
         else:  # pragma: no cover - pydantic prevents this
             raise TypeError(f"unsupported operation: {operation!r}")
-    return events
+    return events, skipped
 
 
 def apply_operations(
@@ -172,11 +157,11 @@ def apply_operations(
     """Apply a list of operations in one transaction, then dispatch events."""
     now = clock.now().isoformat()
     with transaction(conn):
-        events = _apply_in_transaction(
+        events, skipped = _apply_in_transaction(
             conn, operations, now=now, source=source, upload_id=upload_id
         )
     (dispatcher or default_dispatcher()).dispatch(events)
-    return ApplyResult(applied=True, events=events)
+    return ApplyResult(applied=True, events=events, skipped=skipped)
 
 
 def apply_proposal(
@@ -185,6 +170,8 @@ def apply_proposal(
     *,
     clock: Clock,
     dispatcher: EventDispatcher | None = None,
+    mass_change_fraction: float | None = None,
+    mass_confirmed: bool = False,
 ) -> ApplyResult:
     """Confirm a proposal. A second confirmation is always a no-op."""
     now = clock.now().isoformat()
@@ -194,15 +181,104 @@ def apply_proposal(
             raise LookupError(f"proposal {proposal_id} does not exist")
         if proposal.status != "pending":
             return ApplyResult(applied=False, events=[])
+        operations = _OPERATIONS_ADAPTER.validate_json(proposal.ops_json)
+        if (
+            mass_change_fraction is not None
+            and not mass_confirmed
+            and exceeds_mass_change(operations, count_open_tasks(conn), mass_change_fraction)
+        ):
+            return ApplyResult(applied=False, events=[], needs_mass_confirmation=True)
         if not set_proposal_status(conn, proposal_id, "applied", now, expected="pending"):
             return ApplyResult(applied=False, events=[])
-        operations = _OPERATIONS_ADAPTER.validate_json(proposal.ops_json)
-        events = _apply_in_transaction(
+        events, skipped = _apply_in_transaction(
             conn, operations, now=now, source="upload", upload_id=proposal.upload_id
         )
         set_upload_status(conn, proposal.upload_id, "applied")
     (dispatcher or default_dispatcher()).dispatch(events)
-    return ApplyResult(applied=True, events=events)
+    return ApplyResult(applied=True, events=events, skipped=skipped)
+
+
+def proposal_operations(conn: sqlite3.Connection, proposal_id: int) -> list[Operation] | None:
+    proposal = get_proposal(conn, proposal_id)
+    if proposal is None:
+        return None
+    return list(_OPERATIONS_ADAPTER.validate_json(proposal.ops_json))
+
+
+def resolve_flag(
+    conn: sqlite3.Connection,
+    proposal_id: int,
+    index: int,
+    choice: str,
+    *,
+    today: date,
+    working_days: Sequence[int] | frozenset[int],
+) -> list[Operation] | None:
+    """Resolve one flagged operation in place; return the new list, or None if stale.
+
+    ``choice`` is ``ignore``, ``new`` (create it as a new task) or ``task:<id>`` (the user says
+    the line refers to that task). Operations keep their position so earlier buttons stay valid,
+    and a flag that is already resolved cannot be resolved twice.
+    """
+    with transaction(conn):
+        proposal = get_proposal(conn, proposal_id)
+        if proposal is None or proposal.status != "pending":
+            return None
+        operations = list(_OPERATIONS_ADAPTER.validate_json(proposal.ops_json))
+        if not 0 <= index < len(operations):
+            return None
+        flag = operations[index]
+        if not isinstance(flag, FlagAmbiguous) or flag.resolved is not None:
+            return None
+        replacement: Operation
+        if choice == "ignore":
+            replacement = flag.model_copy(update={"resolved": "ignored"})
+        elif choice == "new":
+            title = (flag.intended_title or flag.source_text).strip()
+            if not title:
+                return None
+            replacement = CreateTask(
+                title=title,
+                due_date=flag.intended_due_date,
+                due_date_source=(
+                    DueDateSource.EXPLICIT if flag.intended_due_date else DueDateSource.INFERRED
+                ),
+                source_text=flag.source_text,
+            )
+            if replacement.due_date is None:
+                replacement = replacement.model_copy(
+                    update={"due_date": next_working_day(today, working_days)}
+                )
+        elif choice.startswith("task:"):
+            task_id = int(choice.removeprefix("task:"))
+            if task_id not in flag.candidate_task_ids:
+                return None
+            if flag.intended == "reschedule_task" and flag.intended_due_date is not None:
+                replacement = RescheduleTask(
+                    task_id=task_id,
+                    new_due_date=flag.intended_due_date,
+                    source_text=flag.source_text,
+                )
+            elif flag.intended == "create_task" and flag.intended_due_date is None:
+                # "Same task as #N": it is already tracked, so nothing needs to change.
+                replacement = flag.model_copy(update={"resolved": "ignored"})
+            elif flag.intended == "create_task":
+                replacement = RescheduleTask(
+                    task_id=task_id,
+                    new_due_date=flag.intended_due_date,  # type: ignore[arg-type]
+                    source_text=flag.source_text,
+                )
+            else:
+                replacement = CompleteTask(
+                    task_id=task_id, evidence="confirmed by user", source_text=flag.source_text
+                )
+        else:
+            return None
+        operations[index] = replacement
+        update_proposal_ops(
+            conn, proposal_id, _OPERATIONS_ADAPTER.dump_json(operations).decode("utf-8")
+        )
+    return operations
 
 
 def cancel_proposal(conn: sqlite3.Connection, proposal_id: int, *, clock: Clock) -> bool:
@@ -318,10 +394,13 @@ __all__ = [
     "apply_operations",
     "apply_proposal",
     "cancel_proposal",
+    "check_operations",
     "complete_task_command",
     "drop_task_command",
     "expire_proposals",
     "move_task_command",
+    "proposal_operations",
+    "resolve_flag",
     "store_proposal",
     "validate_operations",
 ]

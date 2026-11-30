@@ -13,7 +13,20 @@ Telegram handlers / CLI / scheduler
         ^              |
         |              +-> core/events.py (post-commit sinks)
         |
- adapters/llm/*  (VisionExtractor, image prep, prompts, narrator)
+ adapters/llm/*  (VisionExtractor <- Single/TwoStageExtractor <- ChatModel providers)
+```
+
+Model layer, inside `adapters/llm/` (nothing outside it knows which provider is in use):
+
+```
+VisionExtractor            what the rest of the system sees
+ |- SingleStageExtractor   image + context -> operations
+ '- TwoStageExtractor      transcriber (vision) -> text -> interpreter (text-only) -> operations
+        |
+ structured.py   modes (tool / json_schema / prompt), JSON recovery, one shared retry
+ throttle.py     ManagedChat: rate limiter, retry/backoff, daily cap, llm_calls logging
+        |
+ ChatModel       openai_compat.py | anthropic.py | fake.py   (one file per provider)
 ```
 
 `core` has no Telegram or LLM SDK imports and contains no network calls. All SQL lives in
@@ -29,15 +42,19 @@ core and never the reverse. `config.py`, `cli.py` and `scheduler.py` sit above b
    upload may be retried.
 4. `build_pipeline_context` reads only open tasks from SQLite, caps and orders them, and adds the
    configured timezone, date, weekday and conventions text.
-5. A `VisionExtractor` adapter calls the configured provider and returns a validated
-   `ExtractionResult`. The model proposes operations by task ID; it never receives the full history
-   and never writes to the database.
-6. `validate_operations` re-checks IDs and dates against current state, converting unsupported or
-   unsafe operations to `flag_ambiguous`. `apply_date_defaults` computes inferred dates in code.
+5. A `VisionExtractor` built by `registry.build_extractor` calls the configured provider(s) and
+   returns a validated `ExtractionResult`. The model proposes operations by task ID; it never
+   receives the full history and never writes to the database. The prompt is budgeted against the
+   slot's known context size (oldest-due open tasks are dropped first and the user is told how many).
+6. `check_operations` runs the guards in `core/guards.py` against *all* open tasks, converting
+   unsafe or doubtful operations to `flag_ambiguous` with a specific reason and reporting which
+   guards fired. `apply_date_defaults` computes inferred dates in code. An empty result is reported
+   as "nothing found", not as success.
 7. A pending proposal is stored in one transaction. Telegram renders an HTML-escaped diff with
-   Confirm and Cancel buttons.
-8. Confirm applies all operations in one transaction, writes a `task_events` row for every state
-   change, marks the proposal/upload applied and dispatches events. A second confirm is a no-op.
+   one-tap flag resolution, a mass-change warning when needed, and Confirm and Cancel buttons.
+8. Confirm applies all operations in one transaction (after an extra tap for a mass change), writes
+   a `task_events` row for every state change, marks the proposal/upload applied and dispatches
+   events. A second confirm is a no-op.
 
 Albums are buffered briefly so all pages share one hash, one extraction call and one proposal. A
 page that fails preprocessing is skipped and reported while the remaining pages continue.
@@ -45,7 +62,8 @@ page that fails preprocessing is skipped and reported while the remaining pages 
 ## Storage
 
 The `0001_init.sql` migration creates `tasks`, `task_events`, `notes`, `uploads`, `proposals`,
-`llm_calls`, `scheduled_runs` and `schema_version`. Several nullable columns on `tasks` are reserved
+`llm_calls`, `scheduled_runs` and `schema_version`; `0002` adds slot, provider, structured mode and
+latency columns to `llm_calls`. Several nullable columns on `tasks` are reserved
 for future features and unused in the base model. Connections enable foreign keys and WAL mode;
 nested helpers use savepoints so composable functions still commit atomically.
 
@@ -66,18 +84,21 @@ and labelled non-authoritative. Reports are saved to `REPORTS_DIR` and sent as a
 ## Extension points
 
 - `EventSink` in `core/events.py`: subscribe to committed task changes without editing core logic.
-- `VisionExtractor` in `adapters/llm/base.py`: add a provider by implementing one method.
-- `Narrator` in `adapters/llm/narrative.py`: alternative narrative providers use the same pattern.
+- `ChatModel` in `adapters/llm/base.py`: add a provider by writing one file and registering it in
+  `registry.py`; see [adding-a-provider.md](adding-a-provider.md).
+- `VisionExtractor`: the only model interface the rest of the system uses.
+- `Narrator` in `adapters/llm/narrative.py`: the optional report paragraph, over any `ChatModel`.
 - `MessageSender` in `scheduler.py`: delivery is decoupled from the Telegram bot.
-- `conventions.md` and the prompt files under `prompts/`: change note interpretation without code.
+- `conventions.md`, `glossary.txt` and the prompt files under `adapters/llm/prompts/`: change note interpretation without code.
 
 ## File map
 
-- `src/taskscribe/core/`: domain models, clock, DB runner, repository, validation, reconciliation,
-  reports, events and shared pipeline.
-- `src/taskscribe/adapters/llm/`: image preprocessing, prompt assembly, Anthropic and fake
-  providers, narrator and the provider factory.
+- `src/taskscribe/core/`: domain models, clock, DB runner, repository, guards, operations,
+  reconciliation, reports, events and shared pipeline.
+- `src/taskscribe/adapters/llm/`: protocols and errors (`base`), structured output, throttling,
+  providers (`openai_compat`, `anthropic`, `fake`), extractors (`pipeline`), registry, prompts and
+  `presets.toml`, image preprocessing, `provider-check` and the narrator.
 - `src/taskscribe/adapters/telegram/`: handlers, auth and HTML rendering.
-- `src/taskscribe/migrations/`, `prompts/`: shipped SQL and prompt files.
+- `src/taskscribe/migrations/`: shipped SQL.
 - `evals/`: labelled case format, synthetic image generator and harness documentation.
 - `deploy/`: example systemd unit, Dockerfile and Compose file.

@@ -1,4 +1,4 @@
-Read the attached page image(s) and call `submit_extraction` once.
+Read the attached page image(s) and answer with the JSON object.
 
 Today: 2026-01-05 (Monday)
 Timezone: UTC

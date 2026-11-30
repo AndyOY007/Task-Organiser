@@ -69,7 +69,7 @@ def settings(tmp_path):
         timezone="UTC",
         reports_dir=tmp_path / "reports",
         allowed_telegram_user_ids=str(ALLOWED_ID),
-        llm_provider="fake",
+        extractor_provider="fake",
     )
 
 

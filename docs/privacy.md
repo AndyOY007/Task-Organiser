@@ -1,28 +1,37 @@
 # Privacy and data retention
 
-## What leaves your machine
+## What leaves your machine, and when
 
-With the default Anthropic provider, each photo upload sends the following to the configured LLM
-provider:
+Whether data leaves the machine depends on each active model slot. A slot is **local** when its
+provider is reached on a loopback or private-network address (derived from the base URL, and
+overridable with `<SLOT>_CAPS_LOCAL`). With a local model, note images and task text stay on this
+machine or your private network. The cost is accuracy and speed: small local models are weaker at
+handwriting and at matching lines to tasks.
 
-- the normalised JPEG bytes (EXIF and all other metadata have been stripped);
-- a text context containing today's date, weekday, timezone, the user's conventions text and the
-  current open tasks as `ID | title | due date`, capped by `CONTEXT_MAX_TASKS`;
-- the fixed system prompt and the strict operation tool schema.
+If **any** active slot is not local, note images and open-task text go to that provider. The process
+therefore refuses to start unless `ACK_REMOTE_LLM=true` is set, `taskscribe init` asks the question in
+plain words, and `/status` shows the same fact. For a remote slot, each upload sends:
 
-If `REPORT_NARRATIVE=true`, the weekly report's computed figures are also sent so the provider can
-return an optional paragraph. The figures themselves are rendered by code and cannot be changed by
-the model.
+- the normalised JPEG bytes (EXIF and all other metadata stripped), unless a two-stage pipeline keeps
+  the transcriber local, in which case only text goes to the interpreter;
+- a text context with today's date, weekday, timezone, the conventions text, the optional glossary
+  and the open tasks as `ID | title | due date`, capped by `CONTEXT_MAX_TASKS`;
+- the fixed system prompt, any few-shot examples and the operation schema.
 
-The provider's retention and training terms depend on your account and settings. Read the
-[Anthropic Privacy Center](https://privacy.claude.com/) and your commercial terms before use. Model
-prices are not copied into this repository; use the
-[current pricing page](https://docs.claude.com/en/docs/about-claude/pricing) for cost estimates.
+If `REPORT_NARRATIVE=true`, the weekly report's computed figures are also sent to the text slot.
+
+**Free hosted tiers may have different data-use terms from paid tiers**, including use of submitted
+content to improve the provider's products. Read the provider's current terms (linked from its
+documentation: see [providers.md](providers.md)) before sending real notes, and use synthetic or
+non-sensitive notes while evaluating a hosted free tier. For Anthropic, see the
+[Privacy Center](https://privacy.claude.com/) and your commercial terms. No terms, limits or prices
+are stated in this repository because they change.
 
 ## What is stored locally
 
 SQLite contains task titles, due dates, event history, upload hashes, notes, proposal operations and
-LLM call metadata. Timestamps are UTC; due dates are plain ISO dates. Generated Markdown reports are
+LLM call metadata (slot, provider, model, structured mode, token counts when reported, latency and
+outcome; never prompts, images or responses). Timestamps are UTC; due dates are plain ISO dates. Generated Markdown reports are
 written under `REPORTS_DIR`.
 
 Transcriptions are only stored as notes when `STORE_TRANSCRIPTS=true`. Image bytes are never stored
@@ -31,14 +40,13 @@ and databases are gitignored by default.
 
 ## Reducing exposure
 
-- Use `LLM_PROVIDER=fake` with `taskscribe ingest --dry-run` to exercise the pipeline without any
-  network call.
+- Use a local model, or `EXTRACTOR_PROVIDER=fake` with `taskscribe ingest --dry-run`, to exercise
+  the pipeline without any data leaving the machine.
 - Keep the allowlist to the single Telegram account that should see the task history.
 - Lower `CONTEXT_MAX_TASKS` if you want less open-task text in each request.
 - Do not put secrets or other people's private data in notes; they will be sent to the provider.
 - Delete the SQLite file and `REPORTS_DIR` when you no longer need the history.
-- A local provider can be added later by implementing the interface in
-  [`adding-a-provider.md`](adding-a-provider.md); no local model is bundled in this base model.
+- Run `taskscribe provider-check`: it reports whether each slot is local.
 
 ## Provider deletion requests
 

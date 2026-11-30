@@ -15,7 +15,7 @@ For security issues, follow [SECURITY.md](../../SECURITY.md) instead of opening 
 
 - OS and Python version:
 - Application version or commit:
-- Provider (`LLM_PROVIDER`) and interface (CLI or Telegram):
+- Pipeline and providers (`LLM_PIPELINE`, `*_PROVIDER`; do not paste keys) and interface (CLI or Telegram):
 
 **Steps to reproduce**
 

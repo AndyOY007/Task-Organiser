@@ -17,6 +17,7 @@ REQUIRED_FILES = (
     "docs/configuration.md",
     "docs/conventions.md",
     "docs/privacy.md",
+    "docs/providers.md",
     "docs/security.md",
     "docs/semantics.md",
     "deploy/Dockerfile",
@@ -43,4 +44,8 @@ def test_pyproject_declares_cli_and_shipped_data() -> None:
     assert data["project"]["scripts"]["taskscribe"] == "taskscribe.cli:main"
     package_data = data["tool"]["setuptools"]["package-data"]["taskscribe"]
     assert "migrations/*.sql" in package_data
-    assert "prompts/*.md" in package_data
+    assert "adapters/llm/prompts/*.md" in package_data
+    assert "adapters/llm/prompts/examples/*.md" in package_data
+    assert "adapters/llm/presets.toml" in package_data
+    assert "anthropic" in data["project"]["optional-dependencies"]
+    assert not any(dep.startswith("anthropic") for dep in data["project"]["dependencies"])

@@ -124,10 +124,10 @@ def test_cli_eval_scores_generated_cases(tmp_path: Path, monkeypatch, capsys) ->
     assert len(generated) == 2
 
     monkeypatch.setenv("DATABASE_PATH", str(tmp_path / "eval.sqlite3"))
-    monkeypatch.setenv("LLM_PROVIDER", "fake")
+    monkeypatch.setenv("TIMEZONE", "UTC")
+    monkeypatch.setenv("EXTRACTOR_PROVIDER", "fake")
     monkeypatch.setenv("CONFIG_FILE", str(tmp_path / "missing.toml"))
     monkeypatch.setenv("CONVENTIONS_PATH", str(tmp_path / "missing.md"))
-    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
 
     results = []
     for case_dir in iter_case_dirs(cases):
@@ -141,4 +141,5 @@ def test_cli_eval_scores_generated_cases(tmp_path: Path, monkeypatch, capsys) ->
     out = capsys.readouterr().out
     assert "create-and-complete: type=1.00 date=1.00" in out
     assert "reschedule-and-ambiguous: type=1.00 date=1.00" in out
-    assert "aggregate: type=1.00 date=1.00 wrong_ids=0 missed_completions=0" in out
+    assert "aggregate: type_accuracy=1.00 date_accuracy=1.00" in out
+    assert "wrong_task_IDs=0 missed_completions=0" in out

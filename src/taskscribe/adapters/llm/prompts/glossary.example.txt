@@ -1,0 +1,2 @@
+# One term per line. Copy to glossary.txt next to your .env and edit. Keep it short.
+# Example (made-up): QBR = quarterly business review

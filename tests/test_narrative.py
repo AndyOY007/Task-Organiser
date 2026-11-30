@@ -1,122 +1,56 @@
 from __future__ import annotations
 
-import asyncio
-from dataclasses import dataclass, field
+import json
 
-import httpx
 import pytest
-from anthropic import APITimeoutError
 
-from taskscribe.adapters.llm.anthropic import TOOL_NAME as EXTRACTION_TOOL
-from taskscribe.adapters.llm.base import ExtractionError, LlmCallLimitError
-from taskscribe.adapters.llm.narrative import TOOL_NAME, AnthropicNarrator
-from taskscribe.core.db import transaction
-from taskscribe.core.repo import record_llm_call
-
-
-@dataclass
-class Block:
-    type: str
-    name: str | None = None
-    input: dict | None = None
+from taskscribe.adapters.llm.base import MalformedOutput
+from taskscribe.adapters.llm.fake import FakeChat
+from taskscribe.adapters.llm.narrative import ChatNarrator, FakeNarrator
+from taskscribe.adapters.llm.registry import build_narrator
+from taskscribe.adapters.llm.throttle import ManagedChat
+from taskscribe.config import Settings
 
 
-@dataclass
-class Usage:
-    input_tokens: int = 5
-    output_tokens: int = 3
-
-
-@dataclass
-class Response:
-    content: list[Block]
-    usage: Usage = field(default_factory=Usage)
-
-
-class FakeMessages:
-    def __init__(self, outcomes: list[object]) -> None:
-        self.outcomes = list(outcomes)
-        self.calls: list[dict] = []
-
-    def create(self, **kwargs) -> Response:
-        self.calls.append(kwargs)
-        outcome = self.outcomes.pop(0)
-        if isinstance(outcome, Exception):
-            raise outcome
-        return outcome
-
-
-class FakeClient:
-    def __init__(self, outcomes: list[object]) -> None:
-        self.messages = FakeMessages(outcomes)
-
-
-def _response(narrative: str = "A useful summary.") -> Response:
-    return Response(
-        content=[Block(type="tool_use", name=TOOL_NAME, input={"narrative": narrative})]
-    )
-
-
-def _narrator(conn, clock, outcomes, *, max_calls: int = 3) -> AnthropicNarrator:
-    return AnthropicNarrator(
-        api_key="not-a-real-secret",
-        model="test-model",
+async def test_narrator_returns_the_validated_paragraph_and_logs_its_purpose(conn, clock):
+    chat = ManagedChat(
+        FakeChat([{"narrative": "  A quiet week.  "}]),
+        slot="extractor",
         conn=conn,
         clock=clock,
-        max_calls_per_day=max_calls,
-        client=FakeClient(outcomes),
-        sleep=lambda _: None,
+        max_calls_per_day=5,
     )
+    assert await ChatNarrator(chat).narrate("Completed: 0") == "A quiet week."
+    assert conn.execute("SELECT purpose FROM llm_calls").fetchone()[0] == "report_narrative"
 
 
-def test_narrative_is_validated_logged_and_keeps_purpose(conn, clock):
-    client = FakeClient([_response()])
-    narrator = _narrator(conn, clock, [])
-    narrator.client = client
-    assert asyncio.run(narrator.narrate("Completed this week: 1")) == "A useful summary."
-    call = client.messages.calls[0]
-    assert call["tool_choice"] == {"type": "auto"}
-    assert call["tools"][0]["strict"] is True
-    assert call["tools"][0]["name"] == TOOL_NAME
-    assert call["tools"][0]["name"] != EXTRACTION_TOOL
-    assert "untrusted data" in call["system"]
-    row = conn.execute("SELECT purpose, model, ok FROM llm_calls").fetchone()
-    assert tuple(row) == ("narrative", "test-model", 1)
+async def test_unusable_narrative_raises_after_one_retry():
+    chat = FakeChat(["nope", "still nope"])
+    with pytest.raises(MalformedOutput):
+        await ChatNarrator(chat).narrate("figures")
+    assert len(chat.requests) == 2
 
 
-def test_invalid_narrative_is_retried_once(conn, clock):
-    invalid = Response(
-        content=[Block(type="tool_use", name=TOOL_NAME, input={"summary": "wrong field"})]
+async def test_figures_are_sent_as_untrusted_data_with_the_fixed_prompt():
+    chat = FakeChat([json.dumps({"narrative": "ok"})])
+    await ChatNarrator(chat).narrate("Completed: 3")
+    request = chat.requests[0]
+    assert "untrusted data" in request.user and "Completed: 3" in request.user
+    assert "Do not" in request.system  # the fixed narrative rules
+
+
+async def test_fake_narrator_adds_nothing():
+    assert await FakeNarrator().narrate("x") == ""
+
+
+async def test_narrator_uses_the_text_slot_of_the_pipeline(conn, clock):
+    settings = Settings(
+        _env_file=None,
+        timezone="UTC",
+        llm_pipeline="two_stage",
+        transcriber_provider="fake",
+        interpreter_provider="fake",
     )
-    client = FakeClient([invalid, _response("Corrected.")])
-    narrator = _narrator(conn, clock, [])
-    narrator.client = client
-    assert asyncio.run(narrator.narrate("figures")) == "Corrected."
-    assert len(client.messages.calls) == 2
-    assert "invalid fields" in client.messages.calls[1]["messages"][-1]["content"][-1]["text"]
-    assert conn.execute("SELECT COUNT(*) FROM llm_calls WHERE ok = 0").fetchone()[0] == 1
-
-
-def test_narrative_observes_the_shared_daily_cap(conn, clock):
-    with transaction(conn):
-        record_llm_call(
-            conn,
-            purpose="extract",
-            model="test-model",
-            ok=True,
-            created_at=clock.now().isoformat(),
-        )
-    narrator = _narrator(conn, clock, [], max_calls=1)
-    with pytest.raises(LlmCallLimitError, match="daily LLM call limit"):
-        asyncio.run(narrator.narrate("figures"))
-    assert narrator.client.messages.calls == []
-
-
-def test_narrative_timeout_has_a_hard_cap(conn, clock):
-    request = httpx.Request("POST", "https://example.invalid/messages")
-    client = FakeClient([APITimeoutError(request) for _ in range(3)])
-    narrator = _narrator(conn, clock, [])
-    narrator.client = client
-    with pytest.raises(ExtractionError, match="timed out"):
-        asyncio.run(narrator.narrate("figures"))
-    assert len(client.messages.calls) == 3
+    narrator = build_narrator(settings, conn, clock)
+    assert await narrator.narrate("figures") == ""
+    assert conn.execute("SELECT slot FROM llm_calls").fetchone()[0] == "interpreter"

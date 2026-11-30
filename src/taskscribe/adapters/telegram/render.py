@@ -65,13 +65,31 @@ def render_help() -> str:
         "/done &lt;id&gt; — mark a task done\n"
         "/move &lt;id&gt; &lt;date&gt; — ISO date, today, tomorrow or a weekday\n"
         "/drop &lt;id&gt; — drop a task\n"
-        "/report — this week's report\n\n"
+        "/report — this week's report\n"
+        "/status — pipeline, provider, privacy and calls used today\n\n"
         "Send a photo of your notes to propose changes."
     )
 
 
-def render_diff(operations: Sequence[Operation], proposal_id: int) -> str:
+def _flag_label(flag: FlagAmbiguous) -> str:
+    ids = ", ".join(f"#{item}" for item in flag.candidate_task_ids) or "none"
+    return f"{flat(flag.reason, 100)} (candidates: {ids})"
+
+
+def render_diff(
+    operations: Sequence[Operation],
+    proposal_id: int,
+    *,
+    mass_change: bool = False,
+    warnings: Sequence[str] = (),
+) -> str:
     lines = [f"<b>Proposal #{proposal_id}</b>", ""]
+    if mass_change:
+        lines += [
+            "<b>⚠ Large change:</b> this proposal completes or moves a big share of your open "
+            "tasks. Check the lines below; confirming will ask once more.",
+            "",
+        ]
     if not operations:
         lines.append("No operations were found on the page.")
     for number, operation in enumerate(operations, 1):
@@ -98,12 +116,76 @@ def render_diff(operations: Sequence[Operation], proposal_id: int) -> str:
                 f"{number}. <b>add_note</b> — {flat(operation.body, 120)}\n   from: {source}"
             )
         elif isinstance(operation, FlagAmbiguous):
-            ids = ", ".join(f"#{item}" for item in operation.candidate_task_ids) or "none"
+            state = " — <i>ignored</i>" if operation.resolved else ""
             lines.append(
-                f"{number}. <b>flag_ambiguous</b> — {flat(operation.reason, 100)} "
-                f"(candidates: {ids})\n   from: {source}"
+                f"{number}. <b>flag_ambiguous</b>{state} — {_flag_label(operation)}\n"
+                f"   from: {source}"
             )
+    if any(isinstance(op, FlagAmbiguous) and op.resolved is None for op in operations):
+        lines += [
+            "",
+            "Tap a button under a flagged line to resolve it. Unresolved flags change nothing.",
+        ]
+    for warning in warnings:
+        lines += ["", f"Note: {flat(warning, 300)}"]
     lines += ["", "Confirm to apply all operations, or cancel to discard them."]
+    return "\n".join(lines)
+
+
+def _candidate_button(flag: FlagAmbiguous, index: int, proposal_id: int, task_id: int):
+    if flag.intended == "reschedule_task" or (
+        flag.intended == "create_task" and flag.intended_due_date is not None
+    ):
+        label = f"{index + 1}: Move #{task_id}"
+    elif flag.intended == "create_task":
+        label = f"{index + 1}: Same as #{task_id}"
+    else:
+        label = f"{index + 1}: Done #{task_id}"
+    return InlineKeyboardButton(label, callback_data=f"r:{proposal_id}:{index}:c{task_id}")
+
+
+def diff_keyboard(
+    operations: Sequence[Operation], proposal_id: int, *, confirm_label: str = "Confirm"
+) -> InlineKeyboardMarkup:
+    """One row per unresolved flag (one tap each), then Confirm and Cancel."""
+    rows: list[list[InlineKeyboardButton]] = []
+    for index, operation in enumerate(operations):
+        if not isinstance(operation, FlagAmbiguous) or operation.resolved is not None:
+            continue
+        row = [
+            _candidate_button(operation, index, proposal_id, task_id)
+            for task_id in operation.candidate_task_ids[:2]
+        ]
+        row.append(
+            InlineKeyboardButton(f"{index + 1}: New", callback_data=f"r:{proposal_id}:{index}:n")
+        )
+        row.append(
+            InlineKeyboardButton(f"{index + 1}: Ignore", callback_data=f"r:{proposal_id}:{index}:i")
+        )
+        rows.append(row)
+    rows.append(
+        [
+            InlineKeyboardButton(confirm_label, callback_data=f"p:c:{proposal_id}"),
+            InlineKeyboardButton("Cancel", callback_data=f"p:x:{proposal_id}"),
+        ]
+    )
+    return InlineKeyboardMarkup(rows)
+
+
+def mass_confirm_keyboard(proposal_id: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton("Confirm anyway", callback_data=f"p:y:{proposal_id}"),
+                InlineKeyboardButton("Cancel", callback_data=f"p:x:{proposal_id}"),
+            ]
+        ]
+    )
+
+
+def render_status(rows: Sequence[tuple[str, str]]) -> str:
+    lines = ["<b>Status</b>", ""]
+    lines += [f"{esc(key)}: {esc(value)}" for key, value in rows]
     return "\n".join(lines)
 
 

@@ -12,8 +12,8 @@ def test_migrations_are_idempotent(tmp_path):
     conn = connect(path)
     try:
         assert current_version(conn) == 0
-        assert migrate(conn) == 1
-        assert migrate(conn) == 1
+        assert migrate(conn) == 2
+        assert migrate(conn) == 2
         tables = {
             row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
         }

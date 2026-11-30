@@ -10,44 +10,38 @@ task state.
 
 ## Current status
 
-The base model is complete (milestone 6 of 6). Working now:
+The base model is built to the provider-agnostic spec. Working now (all tested offline):
 
-- `src/` package with `pyproject.toml`, ruff, pytest, CI, MIT licence and service examples.
-- Environment/TOML configuration loading (`taskscribe.config`).
-- Injectable UTC clock (`taskscribe.core.clock`).
-- SQLite connections with foreign keys + WAL, nested transactions and numbered migrations.
-- `0001_init.sql` with the full base schema.
-- Pydantic operation union and extraction context models.
-- All SQL in `core/repo.py`, with task event logging in the same transaction.
-- Mandatory validation: unknown/non-open IDs, past dates and near-duplicate creations become
-  ambiguities. Confirmed proposals are idempotent.
-- Date defaults, carry-over matching and reschedule counting; see
-  [`docs/semantics.md`](docs/semantics.md).
-- Digest and weekly report queries/renderers, plus local-time delivery with startup catch-up and
-  `scheduled_runs` guards.
-- Image preprocessing (EXIF orientation, metadata stripping, downscaling to 1568 px, JPEG) and
-  order-independent album hashing.
-- Prompt assembly from a version-controlled core prompt plus editable conventions; golden-file
-  tests cover both system and user prompts.
-- `VisionExtractor` protocol with a deterministic fake provider and an Anthropic provider using a
-  strict tool schema derived from the domain models, one validation retry, a daily call cap and
-  logged attempts.
-- Shared ingestion pipeline: duplicate hashes produce one proposal, failed uploads are retryable,
-  and `--dry-run` stores nothing.
+- **Model layer** in `adapters/llm/`: a `VisionExtractor` interface over a lower-level `ChatModel`,
+  with three providers: generic `openai_compat` (the default and the free-model path: local
+  Ollama, hosted free tiers, aggregators), `anthropic` (the upgrade path, optional extra) and an
+  offline `fake`. Structured output works in `tool`, `json_schema` and `prompt` modes with deliberate
+  fallback and robust JSON recovery; calls are throttled, retried with backoff, capped per day and
+  logged. One shared contract suite every provider must pass.
+- **Single-stage and two-stage extraction** (`LLM_PIPELINE`): a vision transcriber plus a text-only
+  interpreter, each slot configured independently (`EXTRACTOR_*`, `TRANSCRIBER_*`, `INTERPRETER_*`).
+- **Correctness comes from code, not the model**: model-independent guards (unknown/closed IDs, bad
+  or implausible dates, source-text agreement, duplicate creations, duplicate operations, a
+  mass-change gate, title sanity) turn doubtful operations into flags you resolve in one tap.
+  See [`docs/semantics.md`](docs/semantics.md).
+- **Privacy is explicit and enforced**: a slot that is not local needs `ACK_REMOTE_LLM=true`, and
+  `/status` shows where your data goes and how many model calls are used today.
+- `provider-check` (connectivity, image input, structured modes, a context canary against silent
+  truncation, latency) and `eval` (`--compare`, `--slot`) to measure a model on your own handwriting.
 - Telegram bot with allowlist-first handlers, photo and album ingestion, an escaped confirmation
-  diff with Confirm/Cancel buttons, idempotent callbacks, and `/help`, `/today`, `/open`, `/done`,
-  `/move`, `/drop` and `/report` commands.
-- Weekly reports saved under `REPORTS_DIR`; optional LLM narrative is appended after the
-  authoritative, code-rendered numbers.
-- Full CLI: `init`, `run`, `ingest`, `digest --now`, `report --week [--date]`, `tasks`, `export`,
-  `migrate` and `eval`.
-- Offline eval harness with two synthetic cases and documented metrics; see
-  [`evals/README.md`](evals/README.md).
+  diff with Confirm/Cancel and flag-resolution buttons, idempotent callbacks, and `/help`, `/today`,
+  `/open`, `/done`, `/move`, `/drop`, `/report` and `/status`.
+- SQLite with numbered migrations, a full event log, reschedule counting, digest and weekly report
+  with catch-up and `scheduled_runs` guards, and the CLI: `init`, `run`, `ingest`, `provider-check`,
+  `eval`, `digest --now`, `report --week`, `tasks`, `export`, `migrate`.
 
 ## Quickstart
 
-About fifteen minutes on Python 3.11+ with a Telegram bot token from BotFather. An Anthropic API key
-is needed for real extraction; use `LLM_PROVIDER=fake` to try the CLI without one.
+About fifteen minutes on Python 3.11+ with a Telegram bot token from BotFather and a free model
+provider. A free provider can be a local vision model served by Ollama (nothing leaves your machine)
+or a hosted free tier with an OpenAI-compatible endpoint. Read [`docs/providers.md`](docs/providers.md)
+and the provider's current terms first: free hosted tiers may use submitted content differently from
+paid tiers, so use non-sensitive notes while evaluating.
 
 ```sh
 git clone <your-fork-url> taskscribe
@@ -55,15 +49,20 @@ cd taskscribe
 python3 -m venv .venv
 .venv/bin/pip install -e '.[dev]'
 
-# Interactive setup: timezone, allowlist, provider and secrets are written to .env (mode 600).
+# Interactive setup: timezone (no default), allowlist, provider preset and secrets go to .env
+# (mode 600). It asks plainly before any data is allowed to leave this machine.
 .venv/bin/taskscribe init
+
+# Check the model before relying on it: image input, structured modes, context window.
+.venv/bin/taskscribe provider-check
 
 # Start long polling; the scheduler and startup catch-up are included.
 .venv/bin/taskscribe run
 ```
 
-Then send a note photo to the bot in a private chat. Review the proposed operations and press
-Confirm or Cancel. Check `/today` for due and overdue tasks.
+Then send a note photo to the bot in a private chat. Review the proposed operations, tap a button
+under any flagged line to resolve it, and press Confirm or Cancel. Check `/today` for due and
+overdue tasks and `/status` for the model and privacy status.
 
 The allowlist is mandatory. The process refuses to start when it is empty, and every handler checks
 it before touching a message or the database. Long polling means no public URL or TLS certificate
@@ -72,13 +71,30 @@ is needed.
 ### Try extraction without credentials
 
 ```sh
-LLM_PROVIDER=fake .venv/bin/taskscribe migrate
-LLM_PROVIDER=fake .venv/bin/taskscribe ingest /path/to/your/note.jpg --dry-run
+TIMEZONE=UTC EXTRACTOR_PROVIDER=fake .venv/bin/taskscribe migrate
+TIMEZONE=UTC EXTRACTOR_PROVIDER=fake .venv/bin/taskscribe ingest /path/to/your/note.jpg --dry-run
 ```
 
-The fake provider returns an empty operation list; tests inject scripted results. Copy
-`src/taskscribe/prompts/conventions.example.md` to `conventions.md` if you want to customise note
-markers.
+The fake provider returns an empty operation list ("nothing found"); tests inject scripted results.
+Copy `src/taskscribe/adapters/llm/prompts/conventions.example.md` to `conventions.md` to customise
+note markers.
+
+### Upgrading to Claude
+
+Switching from the free model to Claude is a configuration change, no code change:
+
+```sh
+pip install -e '.[anthropic]'
+# in .env
+EXTRACTOR_PROVIDER=anthropic
+EXTRACTOR_MODEL=<model from Anthropic's current list>
+EXTRACTOR_API_KEY=<key>
+LLM_PIPELINE=single        # only needed if you were using two_stage
+ACK_REMOTE_LLM=true        # required whenever a slot is not local
+```
+
+See [`docs/providers.md`](docs/providers.md) for the exact before and after. The Anthropic provider
+is **unverified against the live API** until someone runs `taskscribe provider-check` with a real key.
 
 ### Other CLI commands
 
@@ -91,6 +107,7 @@ markers.
 
 python evals/generate_images.py            # create gitignored synthetic note images
 .venv/bin/taskscribe eval evals/cases      # per-case and aggregate scores
+.venv/bin/taskscribe eval evals/cases --compare free.env paid.env
 ```
 
 Scheduled delivery is guarded by `scheduled_runs`, so restarting after the digest time sends one
@@ -104,7 +121,8 @@ digest for that date, not two. Manual CLI reads do not consume those guards.
 - [Privacy and data retention](docs/privacy.md)
 - [Note conventions](docs/conventions.md)
 - [Architecture](docs/architecture.md)
-- [Adding an extractor provider](docs/adding-a-provider.md)
+- [Model providers, presets and the free-to-Claude swap](docs/providers.md)
+- [Adding a provider](docs/adding-a-provider.md)
 - [Evaluation cases](evals/README.md)
 - [Implementation decisions](docs/DECISIONS.md)
 
@@ -129,16 +147,26 @@ pull request.
 
 ## Privacy
 
-Note images and open-task text are sent to the configured LLM provider. Read
-[`docs/privacy.md`](docs/privacy.md) before use. Model prices are not copied into this repository;
-see the [current provider pricing](https://docs.claude.com/en/docs/about-claude/pricing).
+With a local model, note images and open-task text stay on your machine or private network. With any
+other provider they are sent to it. Read [`docs/privacy.md`](docs/privacy.md) before use. Prices,
+limits and data-use terms are not stated in this repository because they change; read your
+provider's current documentation.
 
 ## Unverified
 
-No live Anthropic call was made: the provider is tested with mocked SDK responses, and the strict
-tool schema is checked as generated from the pydantic models. Forced tool choice is avoided because
-current Sonnet 5.5 documentation does not support it; see [`docs/DECISIONS.md`](docs/DECISIONS.md).
-No live Telegram conversation was performed: handlers are tested with mocked updates, bot methods
-and file downloads. Scheduler jobs were exercised with an injected clock and a fake sender, not a
-long-running bot process. The CI workflow and the example deployment files have not been executed on
-a hosted runner or a real host.
+Be aware of what has not been exercised for real:
+
+- **No live model call of any kind was made.** The `openai_compat` provider is tested against mocked
+  HTTP responses, the `anthropic` provider against mocked SDK responses. Real servers deviate in
+  small ways; run `taskscribe provider-check` against yours.
+- **The provider presets are unverified**: base URLs and docs links in `presets.toml` were written
+  from memory of the providers' documentation and are all marked `verify = true`. No model names are
+  listed on purpose. The candidate local models in `docs/providers.md` are to evaluate, not recommend.
+- **How to raise a local server's context window is not verified here.** The context canary in
+  `provider-check` exists to detect silent truncation; follow the server's current documentation.
+- **Forced tool choice** is avoided with the Anthropic provider based on documentation read when it
+  was written; see [`docs/DECISIONS.md`](docs/DECISIONS.md).
+- No live Telegram conversation was performed: handlers are tested with mocked updates, bot methods
+  and file downloads. Scheduler jobs were exercised with an injected clock and a fake sender, not a
+  long-running bot process. The CI workflow and the example deployment files have not been executed
+  on a hosted runner or a real host.

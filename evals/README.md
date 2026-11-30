@@ -41,10 +41,22 @@ python evals/generate_images.py
 ```
 
 `taskscribe eval` accepts either one case directory or a parent directory. It uses the configured
-`LLM_PROVIDER`, so set `LLM_PROVIDER=fake` for an offline smoke test or leave the Anthropic provider
-configured to score real extraction. `--date YYYY-MM-DD` overrides "today" for cases with fixed
-dates. Every case runs through the same `validate_operations` and date-default code as production,
-so the score reflects what the application would actually apply.
+pipeline and slots, so set `EXTRACTOR_PROVIDER=fake` for an offline smoke test or configure a real
+model to score real extraction. It respects the daily call cap and the throttle. `--date YYYY-MM-DD`
+overrides "today" for cases with fixed dates. Every case runs through the same guards and
+date-default code as production, so the score reflects what the application would actually apply
+(the future-date horizon is widened so the fixed far-future dates in cases do not trip it).
+
+```sh
+# Compare two configurations over the same cases, side by side
+.venv/bin/taskscribe eval evals/cases --compare free.env paid.env
+
+# Force single-stage (extractor) or two-stage (transcriber / interpreter) for this run
+.venv/bin/taskscribe eval evals/cases --slot extractor
+```
+
+`--compare` shows what switching from the free model to a paid one buys on your own handwriting.
+Process environment variables override values in the two env files, so unset conflicting ones.
 
 ## Scores
 
@@ -57,6 +69,9 @@ Output is one line per case plus an aggregate:
 - `missed_completions`: expected `(task_id, source_text)` completion pairs that are absent.
 - `duplicate_creations`: non-create expected source lines that were incorrectly emitted as new
   tasks, which is what a failed carry-over match looks like.
+- `guards_fired`: how many operations the plausibility guards converted to flags.
+- `flagged`: flagged operations over all operations (the flagged rate in the aggregate). A weak model
+  usually flags more; a high rate means more taps for you.
 
 ## Shipped cases
 
